@@ -171,6 +171,35 @@ type resourceCacheEntry struct {
 	at        time.Time
 }
 
+// parseXR reads one workspace file as a platform XR, or returns nil for anything else.
+func parseXR(content []byte) *resourceJSON {
+	// apiVersion alone first. A full unmarshal of a non-XR file can fail with a
+	// type error that quotes the offending value, so anything committed here
+	// that is not ours never reaches a decoder that could log its contents.
+	var head struct {
+		APIVersion string `yaml:"apiVersion"`
+	}
+	if err := yaml.Unmarshal(content, &head); err != nil {
+		slog.Warn("parse yaml", "err", err)
+		return nil
+	}
+	if !strings.HasPrefix(head.APIVersion, "platform.local.lab") {
+		return nil
+	}
+	var m xrManifest
+	if err := yaml.Unmarshal(content, &m); err != nil {
+		slog.Warn("parse xr", "err", err)
+		return nil
+	}
+	ns, _ := m.Spec.Parameters["namespace"].(string)
+	return &resourceJSON{
+		Name:      m.Metadata.Name,
+		Kind:      m.Kind,
+		Namespace: ns,
+		Spec:      m.Spec.Parameters,
+	}
+}
+
 func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !validWorkspaceName.MatchString(name) {
@@ -221,34 +250,7 @@ func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 				fetchFailed.Store(true)
 				return
 			}
-
-			// apiVersion alone first. A full unmarshal of a non-XR file can fail with a
-			// type error that quotes the offending value, so anything committed here
-			// that is not ours never reaches a decoder that could log its contents.
-			var head struct {
-				APIVersion string `yaml:"apiVersion"`
-			}
-			if err := yaml.Unmarshal(content, &head); err != nil {
-				slog.Warn("parse yaml", "path", entry.Path, "err", err)
-				return
-			}
-			if !strings.HasPrefix(head.APIVersion, "platform.local.lab") {
-				return
-			}
-
-			var m xrManifest
-			if err := yaml.Unmarshal(content, &m); err != nil {
-				slog.Warn("parse xr", "path", entry.Path, "err", err)
-				return
-			}
-
-			ns, _ := m.Spec.Parameters["namespace"].(string)
-			parsed[idx] = &resourceJSON{
-				Name:      m.Metadata.Name,
-				Kind:      m.Kind,
-				Namespace: ns,
-				Spec:      m.Spec.Parameters,
-			}
+			parsed[idx] = parseXR(content)
 		}(i, e)
 	}
 	wg.Wait()

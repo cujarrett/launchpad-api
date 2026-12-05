@@ -140,7 +140,9 @@ Temporal runs guest cleanup (`cleanup.go`).
 
 Guest resources are limited to `allowedGuestKinds`: Api, Spa, Sql, NoSql, ObjectStorage, Topic. Wordpress is excluded because it's too heavy. Subscription is excluded because it requires a topic reference and would complicate the zero-input sandbox UX.
 
-Each guest workspace runs one demo. A second build in the same sandbox gets a 409. `POST /api/guest/workspaces/{name}/resources/batch` creates all of a demo's resources in one `upsertFilesAtomic` commit. See `write.go`.
+Each guest workspace runs one demo. The guest picks it before the sandbox exists. `POST /api/guest/workspaces` with `{"name", "kind"}` writes the namespace, `guest.yaml` and every demo resource in one `upsertFilesAtomic` commit, so the 10-minute clock starts with the build. `guest.yaml` gets phase 0 stamped at the same time. `renderGuestDemo` renders the files. See `write.go`.
+
+`POST /api/guest/workspaces/{name}/resources/batch` builds a demo into an existing empty sandbox. It serves pages loaded before the picker moved, and a second build gets a 409.
 
 `buildGuestParams` auto-generates all resource parameters so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_API_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`) and derives the public host from the assigned slot.
 

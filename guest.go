@@ -121,9 +121,8 @@ var guestSlots = []string{
 }
 
 // handleCreateGuestWorkspace creates a guest-<name> workspace (no auth required).
-// The client may suggest a name in the JSON body: {"name":"biscuit-factory"}.
-// If the suggested name is valid and unused it is honoured; otherwise a random
-// name is picked from the pool.
+// The body names the workspace and, optionally, its demo: {"name":"biscuit-factory","kind":"Api"}.
+// With a kind, the demo lands in the same commit, so the 10-minute clock starts with the build.
 func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -131,9 +130,14 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 	// Parse optional name suggestion from body.
 	var body struct {
 		Name string `json:"name"`
+		Kind string `json:"kind"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1*1024)
 	_ = json.NewDecoder(r.Body).Decode(&body) // ignore parse errors - name is optional
+	if body.Kind != "" && body.Kind != "Api" && body.Kind != "WorkflowSpace" {
+		http.Error(w, fmt.Sprintf("kind %q is not available in guest workspaces", body.Kind), http.StatusUnprocessableEntity)
+		return
+	}
 
 	a.guestCreateMu.Lock()
 	defer a.guestCreateMu.Unlock()
@@ -188,7 +192,7 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 	}
 
 	now := time.Now().UTC()
-	metaYAML := fmt.Sprintf("createdAt: %q\nslot: %q\n", now.Format(time.RFC3339), slot)
+	metaYAML := guestMetaYAML(now, slot, body.Kind != "")
 
 	// namespace.yaml and guest.yaml must land together: a workspace with a
 	// namespace but no guest.yaml is invisible to loadGuestWorkspaces' used-name
@@ -211,10 +215,34 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 		{Path: nsPath, Content: RenderNamespace(fullName)},
 		{Path: metaPath, Content: metaYAML},
 	}
-	if err := a.gh.upsertFilesAtomic(ctx, files, "feat: create guest workspace "+fullName); err != nil {
+	commitMsg := "feat: create guest workspace " + fullName
+	var demoResources []resourceJSON
+	if body.Kind != "" {
+		demoFiles, demoNames, err := renderGuestDemo(fullName, slot, fullGuestDemo(body.Kind), nil)
+		if err != nil {
+			slog.Error("create guest workspace: render demo", "workspace", fullName, "err", err)
+			http.Error(w, "render error", http.StatusInternalServerError)
+			return
+		}
+		files = append(files, demoFiles...)
+		commitMsg += " (" + strings.Join(demoNames, ", ") + ")"
+		for _, f := range demoFiles {
+			if res := parseXR([]byte(f.Content)); res != nil {
+				demoResources = append(demoResources, *res)
+			}
+		}
+	}
+	if err := a.gh.upsertFilesAtomic(ctx, files, commitMsg); err != nil {
 		slog.Error("create guest workspace", "workspace", fullName, "err", err)
 		http.Error(w, "failed to create workspace", http.StatusInternalServerError)
 		return
+	}
+	if len(demoResources) > 0 {
+		// GitHub can list a new directory without its files for a moment.
+		// The page reads its cards from here straight after this returns.
+		a.resourceCacheMu.Lock()
+		a.resourceCache[fullName] = resourceCacheEntry{resources: demoResources, at: time.Now()}
+		a.resourceCacheMu.Unlock()
 	}
 
 	created := guestWorkspaceJSON{
@@ -254,15 +282,7 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
-	var req struct {
-		Kind        string `json:"kind"`
-		WithCache   bool   `json:"withCache"`
-		WithSql     bool   `json:"withSql"`
-		WithNoSql   bool   `json:"withNoSql"`
-		WithStorage bool   `json:"withStorage"`
-		WithSpa     bool   `json:"withSpa"`
-		WithApi     bool   `json:"withApi"`
-	}
+	var req guestDemo
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return
@@ -318,7 +338,58 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	// Build the ordered plan of kinds to create, mirroring the guest-create UI.
+	files, createdNames, err := renderGuestDemo(workspaceName, wsSlot, req, entries)
+	if err != nil {
+		slog.Error("create guest resource batch: render", "err", err)
+		http.Error(w, "render error", http.StatusInternalServerError)
+		return
+	}
+
+	commitMsg := fmt.Sprintf("feat: create guest resources %s (%s)", workspaceName, strings.Join(createdNames, ", "))
+	if err := a.gh.upsertFilesAtomic(ctx, files, commitMsg); err != nil {
+		slog.Error("create guest resource batch", "workspace", workspaceName, "names", createdNames, "err", err)
+		http.Error(w, "failed to create resources", http.StatusInternalServerError)
+		return
+	}
+
+	slog.Info("created guest resources", "workspace", workspaceName, "names", createdNames)
+	w.WriteHeader(http.StatusCreated)
+}
+
+// guestMetaYAML is a new sandbox's guest.yaml.
+func guestMetaYAML(now time.Time, slot string, withDemo bool) string {
+	meta := fmt.Sprintf("createdAt: %q\nslot: %q\n", now.Format(time.RFC3339), slot)
+	if withDemo {
+		// Phase 0 is the click. The browser's own phase 0 write can land before this commit does.
+		meta += fmt.Sprintf("phaseTimes:\n    \"0\": %q\n", now.Format(time.RFC3339))
+	}
+	return meta
+}
+
+// guestDemo is the demo a guest asked for. Only kind comes from the guest picker.
+// The add-on flags exist for the batch endpoint.
+type guestDemo struct {
+	Kind        string `json:"kind"`
+	WithCache   bool   `json:"withCache"`
+	WithSql     bool   `json:"withSql"`
+	WithNoSql   bool   `json:"withNoSql"`
+	WithStorage bool   `json:"withStorage"`
+	WithSpa     bool   `json:"withSpa"`
+	WithApi     bool   `json:"withApi"`
+}
+
+// fullGuestDemo is the whole demo a picker card promises.
+func fullGuestDemo(kind string) guestDemo {
+	if kind == "Api" {
+		return guestDemo{Kind: kind, WithCache: true, WithSql: true, WithNoSql: true, WithStorage: true, WithSpa: true}
+	}
+	return guestDemo{Kind: kind}
+}
+
+// renderGuestDemo renders every file of one demo, ready for a single atomic commit.
+// entries is what the workspace already holds, so names and refs account for it.
+func renderGuestDemo(workspaceName, slot string, req guestDemo, entries []ghEntry) ([]batchFile, []string, error) {
+	// The ordered plan of kinds to create, mirroring the guest-create UI.
 	var plan []string
 	switch req.Kind {
 	case "Api":
@@ -347,10 +418,8 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 		req.WithCache, req.WithSql = false, false
 	}
 
-	// Generate a resource name for every planned kind up front, and collect the
-	// full sibling file list (existing + about-to-be-created) so Api's
-	// sqlRef/nosqlRef/objectStorageRefs wiring is correct in a single pass -
-	// no re-read from GitHub needed between resources.
+	// Every name is picked up front, with the full sibling file list (existing plus
+	// about to be created), so the Api's refs are wired in a single pass.
 	allFileNames := make([]string, 0, len(entries)+len(plan))
 	for _, e := range entries {
 		if e.Type == "file" {
@@ -361,9 +430,7 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 	for _, kind := range plan {
 		name, err := generateGuestResourceName(kind, workspaceName, entries)
 		if err != nil {
-			slog.Error("create guest resource batch: generate name", "err", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
+			return nil, nil, fmt.Errorf("generate name: %w", err)
 		}
 		names[kind] = name
 		allFileNames = append(allFileNames, name+".yaml")
@@ -382,7 +449,7 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 			guestImage = envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest")
 		}
 		resourceName := names[kind]
-		params := buildGuestParams(workspaceName, wsSlot, resourceName, kind, guestImage, allFileNames, req.WithCache, req.WithSql)
+		params := buildGuestParams(workspaceName, slot, resourceName, kind, guestImage, allFileNames, req.WithCache, req.WithSql)
 		if req.Kind == "WorkflowSpace" && kind == "Api" {
 			// Two workers, so one can take over when the other is unplugged.
 			params["replicas"] = 2
@@ -390,17 +457,14 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 			// demo-workflow serves /healthz only.
 			delete(params, "readinessCheckPath")
 		}
-		wr := writeRequest{
+		rendered, err := RenderResource(writeRequest{
 			Workspace: workspaceName,
 			Kind:      kind,
 			Name:      resourceName,
 			Params:    params,
-		}
-		rendered, err := RenderResource(wr)
+		})
 		if err != nil {
-			slog.Error("render guest resource batch", "kind", kind, "err", err)
-			http.Error(w, "render error", http.StatusInternalServerError)
-			return
+			return nil, nil, fmt.Errorf("render %s: %w", kind, err)
 		}
 		files = append(files, batchFile{
 			Path:    fmt.Sprintf("%s/%s.yaml", workspaceName, resourceName),
@@ -408,16 +472,7 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 		})
 		createdNames = append(createdNames, resourceName)
 	}
-
-	commitMsg := fmt.Sprintf("feat: create guest resources %s (%s)", workspaceName, strings.Join(createdNames, ", "))
-	if err := a.gh.upsertFilesAtomic(ctx, files, commitMsg); err != nil {
-		slog.Error("create guest resource batch", "workspace", workspaceName, "names", createdNames, "err", err)
-		http.Error(w, "failed to create resources", http.StatusInternalServerError)
-		return
-	}
-
-	slog.Info("created guest resources", "workspace", workspaceName, "kinds", plan, "names", createdNames)
-	w.WriteHeader(http.StatusCreated)
+	return files, createdNames, nil
 }
 
 // buildGuestParams generates all YAML template params for a guest resource.

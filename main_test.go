@@ -453,3 +453,52 @@ func TestGuestBatch_RefusesASecondBuild(t *testing.T) {
 		t.Fatalf("status = %d, want 409", rec.Code)
 	}
 }
+
+func TestGuestCreate_RefusesAKindGuestsCannotPick(t *testing.T) {
+	a := &app{}
+	req := httptest.NewRequest(http.MethodPost, "/api/guest/workspaces", strings.NewReader(`{"name":"foo-bar","kind":"Wordpress"}`))
+	rec := httptest.NewRecorder()
+	a.handleCreateGuestWorkspace(rec, req)
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422", rec.Code)
+	}
+}
+
+func TestGuestMetaYAML_StampsTheClickWithADemo(t *testing.T) {
+	now := time.Date(2026, 12, 4, 23, 52, 20, 0, time.UTC)
+	var meta struct {
+		CreatedAt  string            `yaml:"createdAt"`
+		PhaseTimes map[string]string `yaml:"phaseTimes"`
+	}
+	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, "demo1", true)), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.PhaseTimes["0"] != meta.CreatedAt || meta.CreatedAt != "2026-12-04T23:52:20Z" {
+		t.Fatalf("phase 0 = %q, createdAt = %q, want both 2026-12-04T23:52:20Z", meta.PhaseTimes["0"], meta.CreatedAt)
+	}
+	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, "demo1", false)), &meta); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenderGuestDemo_FullApiDemoIsOneCommit(t *testing.T) {
+	files, names, err := renderGuestDemo("guest-foo-bar", "demo1", fullGuestDemo("Api"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for _, f := range files {
+		res := parseXR([]byte(f.Content))
+		if res == nil {
+			t.Fatalf("%s does not parse as an XR", f.Path)
+		}
+		kinds = append(kinds, res.Kind)
+	}
+	if got := strings.Join(kinds, ","); got != "ObjectStorage,Sql,NoSql,Spa,Api" {
+		t.Fatalf("kinds = %s, want ObjectStorage,Sql,NoSql,Spa,Api", got)
+	}
+	if len(names) != len(files) {
+		t.Fatalf("%d names for %d files", len(names), len(files))
+	}
+}
