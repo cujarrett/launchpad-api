@@ -11,8 +11,8 @@ require (
 	go.temporal.io/api v1.64.4
 	go.temporal.io/sdk v1.53.0
 	gopkg.in/yaml.v3 v3.0.1
-	k8s.io/apimachinery v0.37.3
-	k8s.io/client-go v0.37.3
+	k8s.io/apimachinery v0.37.4
+	k8s.io/client-go v0.37.4
 )
 
 require (
