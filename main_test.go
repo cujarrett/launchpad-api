@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -325,6 +324,12 @@ func TestIsGuestName(t *testing.T) {
 	cases := map[string]bool{
 		"guest-phantom-burrito":            true,
 		"phantom-burrito":                  false,
+		"guest-foo-bar":                    false,
+		"guest-burrito-phantom":            false,
+		"guest-phantom-burrito-api":        false,
+		"guest-phantom":                    false,
+		"guest-phantom-burrito/../my-app":  false,
+		"guest-phantom-burrito%2F..":       false,
 		"guest-a/../my-vinyl":              false,
 		"guest-a/../../launchpad":          false,
 		"guest-a?ref=main":                 false,
@@ -391,8 +396,16 @@ func (f fakeContents) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 }
 
-func contentFile(content string) string {
-	return `{"content":"` + base64.StdEncoding.EncodeToString([]byte(content)) + `"}`
+// knownGuest puts a running sandbox in the cached guest list, as a create does.
+func knownGuest(a *app, name string) {
+	now := time.Now().UTC()
+	a.guestListCache = append(a.guestListCache, guestWorkspaceJSON{
+		Name:      name,
+		Slot:      "demo1",
+		CreatedAt: now.Format(time.RFC3339),
+		ExpiresAt: now.Add(guestTTL).Format(time.RFC3339),
+	})
+	a.guestListCacheAt = time.Now()
 }
 
 func TestListResources_FailedFetchIsAnErrorAndNotCached(t *testing.T) {
@@ -401,6 +414,7 @@ func TestListResources_FailedFetchIsAnErrorAndNotCached(t *testing.T) {
 		"guest-foo-bar": `[{"name":"foo-api.yaml","path":"guest-foo-bar/foo-api.yaml","type":"file"}]`,
 	}
 	a := &app{gh: gh, resourceCache: map[string]resourceCacheEntry{}}
+	knownGuest(a, "guest-foo-bar")
 
 	req := httptest.NewRequest(http.MethodGet, "/api/workspaces/guest-foo-bar/resources", nil)
 	req.SetPathValue("name", "guest-foo-bar")
@@ -421,6 +435,7 @@ func TestListResources_EmptyListIsNotCached(t *testing.T) {
 		"guest-foo-bar": `[{"name":"guest.yaml","path":"guest-foo-bar/guest.yaml","type":"file"}]`,
 	}
 	a := &app{gh: gh, resourceCache: map[string]resourceCacheEntry{}}
+	knownGuest(a, "guest-foo-bar")
 
 	req := httptest.NewRequest(http.MethodGet, "/api/workspaces/guest-foo-bar/resources", nil)
 	req.SetPathValue("name", "guest-foo-bar")
@@ -436,16 +451,15 @@ func TestListResources_EmptyListIsNotCached(t *testing.T) {
 }
 
 func TestGuestBatch_RefusesASecondBuild(t *testing.T) {
-	createdAt := time.Now().UTC().Format(time.RFC3339)
 	gh := newGithubClient("token", "", "foo", "bar")
 	gh.client.Transport = fakeContents{
-		"guest-foo-bar":            `[{"name":"guest.yaml","type":"file"},{"name":"foo-api.yaml","type":"file"}]`,
-		"guest-foo-bar/guest.yaml": contentFile("createdAt: " + createdAt + "\nslot: demo1\n"),
+		"guest-cosmic-taco": `[{"name":"guest.yaml","type":"file"},{"name":"cosmic-taco-api.yaml","type":"file"}]`,
 	}
 	a := &app{gh: gh}
+	knownGuest(a, "guest-cosmic-taco")
 
-	req := httptest.NewRequest(http.MethodPost, "/api/guest/workspaces/guest-foo-bar/resources/batch", strings.NewReader(`{"kind":"Api"}`))
-	req.SetPathValue("name", "guest-foo-bar")
+	req := httptest.NewRequest(http.MethodPost, "/api/guest/workspaces/guest-cosmic-taco/resources/batch", strings.NewReader(`{"kind":"Api"}`))
+	req.SetPathValue("name", "guest-cosmic-taco")
 	rec := httptest.NewRecorder()
 	a.handleCreateGuestResourceBatch(rec, req)
 

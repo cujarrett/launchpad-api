@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -38,7 +39,8 @@ func (a *app) handleGetSchema(w http.ResponseWriter, r *http.Request) {
 
 	xrd, err := a.dynClient.Resource(xrdGVR).Get(ctx, xrdName, metav1.GetOptions{})
 	if err != nil {
-		http.Error(w, fmt.Sprintf("XRD not found: %v", err), http.StatusNotFound)
+		slog.Warn("get schema", "kind", kind, "err", err)
+		http.Error(w, "schema not found", http.StatusNotFound)
 		return
 	}
 
@@ -130,7 +132,8 @@ func (a *app) handleGetResourceValues(w http.ResponseWriter, r *http.Request) {
 	gvr := schema.GroupVersionResource{Group: xrGroup, Version: xrVersion, Resource: plural}
 	obj, err := xrClient(a.dynClient, gvr, tenant).Get(ctx, resource, metav1.GetOptions{})
 	if err != nil {
-		http.Error(w, fmt.Sprintf("not found: %v", err), http.StatusNotFound)
+		slog.Warn("get resource values", "workspace", tenant, "resource", resource, "err", err)
+		http.Error(w, "resource not found in cluster", http.StatusNotFound)
 		return
 	}
 

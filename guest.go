@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,69 +25,64 @@ const (
 	guestMaxCount = 5
 	// A normal run records phases 0-4 and done, plus a reset per retry.
 	guestMaxPhaseWrites = 20
+	// The connections editor has two switches, so four states. Six covers trying each.
+	guestMaxPatchWrites = 6
 )
 
-// isGuestName guards every guest path value. Go's router decodes %2F into a
-// real slash inside {name}, and GitHub resolves "..", so a prefix check alone
-// lets a request write outside the guest directory.
-func isGuestName(name string) bool {
-	return strings.HasPrefix(name, guestPrefix) && validWorkspaceName.MatchString(name)
-}
-
+// A sandbox name is one word from each list, the same lists the Launchpad UI picks from.
+// The name shows on the public home page, in commit messages and in Kubernetes object names.
+// A fixed list means a visitor never chooses that text.
 var (
-	errWorkspaceNotFound = fmt.Errorf("workspace not found")
-	errWorkspaceExpired  = fmt.Errorf("workspace expired")
+	guestWords1 = []string{
+		"atomic", "banana", "blazing", "chrome", "cosmic", "disco", "electric", "frozen",
+		"fuzzy", "golden", "haunted", "jazzy", "laser", "magic", "midnight", "neon",
+		"phantom", "quantum", "rubber", "shadow", "silver", "turbo", "velvet",
+	}
+	guestWords2 = []string{
+		"anvil", "burrito", "cactus", "cannon", "factory", "hamster", "jelly", "llama",
+		"napkin", "penguin", "pickle", "pirate", "pretzel", "rocket", "spatula", "taco",
+		"toaster", "tornado", "volcano", "waffle", "wizard",
+	}
 )
 
-// validateGuestWorkspace reads guest.yaml directly from the workspace path and
-// returns the slot string. This avoids the root listDir call in loadGuestWorkspaces
-// which can return a stale CDN-cached response for a brand-new directory.
-func (a *app) validateGuestWorkspace(ctx context.Context, workspaceName string) (string, error) {
-	// Retry a few times before concluding the workspace doesn't exist - GitHub's
-	// Contents API can briefly 404 a file that was written moments ago (the same
-	// read-after-write consistency hiccup handled elsewhere), and this is called
-	// right after workspace creation when that window is most likely to be hit.
-	// A genuinely missing/deleted workspace still 404s consistently across retries.
-	var metaContent []byte
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(400 * time.Millisecond)
-		}
-		metaContent, err = a.gh.fileContent(ctx, workspaceName+"/guest.yaml")
-		if err == nil {
-			break
-		}
-	}
-	if err != nil {
-		return "", errWorkspaceNotFound
-	}
-	var meta struct {
-		CreatedAt string `yaml:"createdAt"`
-		Slot      string `yaml:"slot"`
-	}
-	if err := yaml.Unmarshal(metaContent, &meta); err != nil {
-		return "", err
-	}
-	t, err := time.Parse(time.RFC3339, meta.CreatedAt)
-	if err != nil || time.Now().After(t.Add(guestTTL)) {
-		return "", errWorkspaceExpired
-	}
-	return meta.Slot, nil
-}
-
-// isValidWord checks if a word is a valid guest name component:
-// lowercase alphanumeric, 2-8 chars, no special chars.
-func isValidWord(w string) bool {
-	if len(w) < 2 || len(w) > 12 {
+// isGuestName guards every guest path value. Only names the word lists can make pass.
+// That rules out "..", slashes and query strings, which GitHub would otherwise resolve.
+// It also means a made-up name is refused before any GitHub or Temporal call.
+func isGuestName(name string) bool {
+	rest, ok := strings.CutPrefix(name, guestPrefix)
+	if !ok {
 		return false
 	}
-	for _, c := range w {
-		if ('a' > c || c > 'z') && ('0' > c || c > '9') {
-			return false
-		}
+	w1, w2, ok := strings.Cut(rest, "-")
+	return ok && slices.Contains(guestWords1, w1) && slices.Contains(guestWords2, w2)
+}
+
+// requireLiveGuest finds a running sandbox, or writes the error response and reports false.
+// It reads the cached guest list, so an unknown name costs no GitHub call.
+func (a *app) requireLiveGuest(ctx context.Context, w http.ResponseWriter, name string) (guestWorkspaceJSON, bool) {
+	if !isGuestName(name) {
+		http.Error(w, "not a guest workspace", http.StatusForbidden)
+		return guestWorkspaceJSON{}, false
 	}
-	return true
+	workspaces, err := a.loadGuestWorkspaces(ctx)
+	if err != nil {
+		slog.Error("find guest workspace: load workspaces", "err", err)
+		http.Error(w, "upstream error", http.StatusBadGateway)
+		return guestWorkspaceJSON{}, false
+	}
+	for _, ws := range workspaces {
+		if ws.Name != name {
+			continue
+		}
+		expiry, err := time.Parse(time.RFC3339, ws.ExpiresAt)
+		if err != nil || time.Now().After(expiry) {
+			http.Error(w, "guest workspace has expired", http.StatusGone)
+			return guestWorkspaceJSON{}, false
+		}
+		return ws, true
+	}
+	http.Error(w, "not found", http.StatusNotFound)
+	return guestWorkspaceJSON{}, false
 }
 
 type guestWorkspaceJSON struct {
@@ -121,7 +117,7 @@ var guestSlots = []string{
 }
 
 // handleCreateGuestWorkspace creates a guest-<name> workspace (no auth required).
-// The body names the workspace and, optionally, its demo: {"name":"biscuit-factory","kind":"Api"}.
+// The body names the workspace and, optionally, its demo: {"name":"cosmic-factory","kind":"Api"}.
 // With a kind, the demo lands in the same commit, so the 10-minute clock starts with the build.
 func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -141,6 +137,13 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 
 	a.guestCreateMu.Lock()
 	defer a.guestCreateMu.Unlock()
+
+	// Without these, one client could fill every slot and keep the demo from everyone else.
+	ip := clientIP(r)
+	if a.guestCreatesLive.full(ip) {
+		http.Error(w, fmt.Sprintf("you already have %d sandboxes running - try again when one expires", guestMaxPerClient), http.StatusTooManyRequests)
+		return
+	}
 
 	existing, err := a.loadGuestWorkspaces(ctx)
 	if err != nil {
@@ -163,24 +166,16 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	// Honour the suggested name if it is valid and unused.
-	var fullName string
-	if suggested := strings.TrimSpace(body.Name); suggested != "" {
-		// Validate format: two words separated by dash, lowercase alphanumeric
-		w1, w2, ok := strings.Cut(suggested, "-")
-		if ok && isValidWord(w1) && isValidWord(w2) {
-			candidateFull := guestPrefix + suggested
-			if usedNames[candidateFull] {
-				// Name is valid but already taken - tell the client so it can reroll.
-				http.Error(w, fmt.Sprintf("%q is already in use - try another name", suggested), http.StatusConflict)
-				return
-			}
-			fullName = candidateFull
-		}
-	}
-	if fullName == "" {
-		// No valid suggestion provided - frontend must suggest a name
+	// The browser picks the name, so its page can open before this call returns.
+	// Only a pair from the server's word lists is accepted.
+	fullName := guestPrefix + strings.TrimSpace(body.Name)
+	if !isGuestName(fullName) {
 		http.Error(w, "invalid or missing workspace name", http.StatusBadRequest)
+		return
+	}
+	if usedNames[fullName] {
+		// Name is valid but already taken - tell the client so it can reroll.
+		http.Error(w, "that name is already in use - try another name", http.StatusConflict)
 		return
 	}
 
@@ -251,6 +246,7 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 		CreatedAt: now.Format(time.RFC3339),
 		ExpiresAt: now.Add(guestTTL).Format(time.RFC3339),
 	}
+	a.guestCreatesLive.add(ip)
 	a.invalidateWorkspacesCache()
 	// Seed the guest list with the new workspace rather than refetching. GitHub's
 	// root listing can lag a fresh directory, which would free this slot for the
@@ -276,10 +272,6 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 // add-ons (SQL, NoSQL, object storage, a paired SPA/API) in a single atomic commit.
 func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Request) {
 	workspaceName := r.PathValue("name")
-	if !isGuestName(workspaceName) {
-		http.Error(w, "not a guest workspace", http.StatusForbidden)
-		return
-	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
 	var req guestDemo
@@ -295,38 +287,14 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	// Validating the workspace and listing its files are independent reads -
-	// run them concurrently instead of paying two round trips back to back.
-	var wsSlot string
-	var validateErr, listErr error
-	var entries []ghEntry
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		wsSlot, validateErr = a.validateGuestWorkspace(ctx, workspaceName)
-	}()
-	go func() {
-		defer wg.Done()
-		entries, listErr = a.gh.listDir(ctx, workspaceName)
-	}()
-	wg.Wait()
-
-	if validateErr == errWorkspaceNotFound {
-		http.NotFound(w, r)
+	ws, ok := a.requireLiveGuest(ctx, w, workspaceName)
+	if !ok {
 		return
 	}
-	if validateErr == errWorkspaceExpired {
-		http.Error(w, "guest workspace has expired", http.StatusGone)
-		return
-	}
-	if validateErr != nil {
-		slog.Error("create guest resource batch: validate workspace", "err", validateErr)
-		http.Error(w, "upstream error", http.StatusBadGateway)
-		return
-	}
-	if listErr != nil {
-		slog.Error("create guest resource batch: list files", "err", listErr)
+	wsSlot := ws.Slot
+	entries, err := a.gh.listDir(ctx, workspaceName)
+	if err != nil {
+		slog.Error("create guest resource batch: list files", "err", err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -351,6 +319,16 @@ func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "failed to create resources", http.StatusInternalServerError)
 		return
 	}
+	// The sandbox held no resources until now, so these files are its whole list.
+	resources := make([]resourceJSON, 0, len(files))
+	for _, f := range files {
+		if res := parseXR([]byte(f.Content)); res != nil {
+			resources = append(resources, *res)
+		}
+	}
+	a.resourceCacheMu.Lock()
+	a.resourceCache[workspaceName] = resourceCacheEntry{resources: resources, at: time.Now()}
+	a.resourceCacheMu.Unlock()
 
 	slog.Info("created guest resources", "workspace", workspaceName, "names", createdNames)
 	w.WriteHeader(http.StatusCreated)
@@ -538,10 +516,6 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 	workspaceName := r.PathValue("name")
 	resourceName := r.PathValue("resource")
 
-	if !isGuestName(workspaceName) {
-		http.Error(w, "not a guest workspace", http.StatusForbidden)
-		return
-	}
 	if !validWorkspaceName.MatchString(resourceName) || (resourceName != "api" && !strings.HasSuffix(resourceName, "-api")) {
 		http.Error(w, "only Api resources can be patched", http.StatusBadRequest)
 		return
@@ -560,36 +534,16 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	// Verify the workspace exists and hasn't expired.
-	workspaces, err := a.loadGuestWorkspaces(ctx)
-	if err != nil {
-		slog.Error("patch guest resource: load workspaces", "err", err)
-		http.Error(w, "upstream error", http.StatusBadGateway)
+	ws, ok := a.requireLiveGuest(ctx, w, workspaceName)
+	if !ok {
 		return
 	}
-	var wsSlot string
-	var found bool
-	for _, ws := range workspaces {
-		if ws.Name != workspaceName {
-			continue
-		}
-		expiry, parseErr := time.Parse(time.RFC3339, ws.ExpiresAt)
-		if parseErr != nil || time.Now().After(expiry) {
-			http.Error(w, "guest workspace has expired", http.StatusGone)
-			return
-		}
-		wsSlot = ws.Slot
-		found = true
-		break
-	}
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
+	wsSlot := ws.Slot
 
 	// Verify the resource file exists.
 	resourcePath := fmt.Sprintf("%s/%s.yaml", workspaceName, resourceName)
-	if _, err := a.gh.fileContent(ctx, resourcePath); err != nil {
+	current, err := a.gh.fileContent(ctx, resourcePath)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -628,11 +582,36 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Saving the connections the Api already has changes nothing, so it costs no commit.
+	if rendered == string(current) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !a.takeGuestPatchWrite(workspaceName) {
+		http.Error(w, "this sandbox has used all its connection changes", http.StatusTooManyRequests)
+		return
+	}
+
 	commitMsg := fmt.Sprintf("feat: update guest resource refs %s/%s", workspaceName, resourceName)
 	if err := a.gh.upsertFile(ctx, resourcePath, commitMsg, rendered); err != nil {
 		slog.Error("patch guest resource: upsert", "workspace", workspaceName, "name", resourceName, "err", err)
 		http.Error(w, "failed to update resource", http.StatusInternalServerError)
 		return
+	}
+
+	// GitHub can serve the old file for a moment, so the cached list takes the new spec now.
+	if res := parseXR([]byte(rendered)); res != nil {
+		a.resourceCacheMu.Lock()
+		if entry, ok := a.resourceCache[workspaceName]; ok {
+			resources := slices.Clone(entry.resources)
+			for i := range resources {
+				if resources[i].Name == resourceName {
+					resources[i] = *res
+				}
+			}
+			a.resourceCache[workspaceName] = resourceCacheEntry{resources: resources, at: entry.at}
+		}
+		a.resourceCacheMu.Unlock()
 	}
 
 	slog.Info("patched guest resource", "workspace", workspaceName, "name", resourceName, "withSql", req.WithSql, "withCache", req.WithCache)
@@ -644,10 +623,6 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 // across browsers and users. Body: { "phase": "1" }. No auth required.
 func (a *app) handleRecordGuestPhase(w http.ResponseWriter, r *http.Request) {
 	workspaceName := r.PathValue("name")
-	if !isGuestName(workspaceName) {
-		http.Error(w, "not a guest workspace", http.StatusForbidden)
-		return
-	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 256)
 	var req struct {
@@ -664,6 +639,10 @@ func (a *app) handleRecordGuestPhase(w http.ResponseWriter, r *http.Request) {
 	validPhases := map[string]bool{"0": true, "1": true, "2": true, "3": true, "4": true, "": true}
 	if !validPhases[req.Phase] {
 		http.Error(w, "invalid phase", http.StatusBadRequest)
+		return
+	}
+
+	if _, ok := a.requireLiveGuest(r.Context(), w, workspaceName); !ok {
 		return
 	}
 
@@ -818,6 +797,9 @@ func (a *app) writeGuestReady(w io.Writer) {
 // invalidate it immediately, so staleness is bounded by actual mutations.
 const guestListCacheTTL = 20 * time.Second
 
+// guestListLag is how long a new sandbox is trusted over a GitHub listing that omits it.
+const guestListLag = time.Minute
+
 // loadGuestWorkspaces lists all live guest-* workspaces with their expiry times,
 // sorted oldest-first (for the "hogging the sandbox" cap message).
 func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, error) {
@@ -826,6 +808,17 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 		cached := a.guestListCache
 		a.guestListCacheMu.Unlock()
 		return cached, nil
+	}
+	a.guestListCacheMu.Unlock()
+
+	// One caller refreshes. The rest wait here, then read what it cached.
+	a.guestListLoadMu.Lock()
+	defer a.guestListLoadMu.Unlock()
+	a.guestListCacheMu.Lock()
+	previous := a.guestListCache
+	if !a.guestListCacheAt.IsZero() && time.Since(a.guestListCacheAt) < guestListCacheTTL {
+		a.guestListCacheMu.Unlock()
+		return previous, nil
 	}
 	a.guestListCacheMu.Unlock()
 
@@ -882,9 +875,19 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 	wg.Wait()
 
 	var result []guestWorkspaceJSON
+	listed := map[string]bool{}
 	for _, e := range entriesOut {
 		if e != nil {
 			result = append(result, *e)
+			listed[e.Name] = true
+		}
+	}
+	// GitHub's root listing can lag a new directory.
+	// A sandbox made in the last minute stays listed, so its slot is not handed out twice.
+	for _, ws := range previous {
+		created, err := time.Parse(time.RFC3339, ws.CreatedAt)
+		if err == nil && !listed[ws.Name] && time.Since(created) < guestListLag {
+			result = append(result, ws)
 		}
 	}
 
@@ -922,48 +925,39 @@ func (a *app) clearStaleGuestMisses(name string) {
 	delete(a.staleGuestMisses, name)
 }
 
-// deleteGuestWorkspaceFiles deletes every file in the guest workspace directory.
+// deleteGuestWorkspaceFiles deletes every file in the guest workspace directory in one commit.
 // ArgoCD and Crossplane cascade from there. It runs as a Temporal activity, which
-// retries it until it succeeds. Each file delete is also retried a few times -
-// GitHub's contents API can briefly 404 the SHA lookup for a file that was just
-// listed, a read-after-write consistency hiccup rather than a real absence.
+// retries it until it succeeds. A directory that is already gone is a success,
+// so a second run, from a retry or another replica, commits nothing.
 func (a *app) deleteGuestWorkspaceFiles(ctx context.Context, name string) error {
 	defer a.invalidateWorkspacesCache()
 	defer a.forgetGuestMeta(name)
+	defer func() {
+		a.resourceCacheMu.Lock()
+		delete(a.resourceCache, name)
+		a.resourceCacheMu.Unlock()
+	}()
 
 	entries, err := a.gh.listDir(ctx, name)
 	if err != nil {
 		slog.Error("guest cleanup: list dir", "workspace", name, "err", err)
 		return err
 	}
-	// namespace.yaml goes last. Deleted any earlier, ArgoCD re-applies the namespace
-	// from CreateNamespace without its tracking annotation, and the app's cascade
-	// delete then leaves it behind.
-	sort.SliceStable(entries, func(i, j int) bool {
-		return entries[j].Name == "namespace.yaml" && entries[i].Name != "namespace.yaml"
-	})
-	ok := true
+	// Every file goes in the same commit. ArgoCD never sees the sandbox without its
+	// namespace.yaml, which it would re-create untracked and then leave behind.
+	var files []batchFile
 	for _, e := range entries {
-		if e.Type != "file" {
-			continue
-		}
-		var err error
-		for attempt := 0; attempt < 3; attempt++ {
-			if attempt > 0 {
-				time.Sleep(time.Second)
-			}
-			if err = a.gh.deleteFile(ctx, e.Path, "chore: cleanup expired guest workspace "+name); err == nil {
-				break
-			}
-		}
-		if err != nil {
-			slog.Error("guest cleanup: delete file", "path", e.Path, "err", err)
-			ok = false
+		if e.Type == "file" {
+			files = append(files, batchFile{Path: e.Path, Delete: true})
 		}
 	}
-	if !ok {
+	if len(files) == 0 {
+		return nil
+	}
+	if err := a.gh.upsertFilesAtomic(ctx, files, "chore: cleanup expired guest workspace "+name); err != nil {
 		// Temporal retries the whole delete.
-		return fmt.Errorf("guest cleanup: %s not fully cleaned", name)
+		slog.Error("guest cleanup: delete files", "workspace", name, "err", err)
+		return fmt.Errorf("guest cleanup: %s not cleaned", name)
 	}
 	slog.Info("guest cleanup: workspace cleaned", "workspace", name)
 	return nil

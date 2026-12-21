@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -151,13 +152,10 @@ func excludedWorkspaces() map[string]bool {
 }
 
 // resourcesCacheTTL bounds how stale the /api/workspaces/{name}/resources
-// listing can be for guest workspaces. Fetching each resource file is a
-// separate GitHub API call, so without a cache repeated page loads/polls
-// re-pay that latency in full. Kept short because guests actively create and
-// delete resources through the UI and expect that to show up promptly - this
-// cache has no active invalidation hook (unlike wsCache/guestListCache), so
-// TTL is the only thing bounding staleness here.
-const resourcesCacheTTL = 3 * time.Second
+// listing can be for guest workspaces. A refresh costs one GitHub call per file,
+// and anyone can ask for it, so the TTL caps what polling a sandbox can spend.
+// Only this API writes guest files, and create, patch and cleanup update the cache themselves.
+const resourcesCacheTTL = 30 * time.Second
 
 // nonGuestResourcesCacheTTL applies to hand-maintained workspaces (everything
 // not prefixed guest-). Those are committed directly to homelab-workspaces
@@ -220,6 +218,18 @@ func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 	}
 	a.resourceCacheMu.Unlock()
 
+	// A sandbox nobody made has no files.
+	known, err := a.workspaceExists(r.Context(), name)
+	if err != nil {
+		slog.Error("list resources: check workspace", "workspace", name, "err", err)
+		http.Error(w, "upstream error", http.StatusBadGateway)
+		return
+	}
+	if !known {
+		writeJSON(w, []resourceJSON{})
+		return
+	}
+
 	entries, err := a.gh.listDir(r.Context(), name)
 	if err != nil {
 		slog.Error("list resources", "workspace", name, "err", err)
@@ -279,6 +289,20 @@ func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, resources)
+}
+
+// workspaceExists reports false for a sandbox name that isn't running.
+// The guest list is cached, so a made-up sandbox name costs no GitHub call.
+// Other names go to GitHub. Traefik's per-visitor rate limit bounds those.
+func (a *app) workspaceExists(ctx context.Context, name string) (bool, error) {
+	if !strings.HasPrefix(name, guestPrefix) {
+		return true, nil
+	}
+	guests, err := a.loadGuestWorkspaces(ctx)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(guests, func(ws guestWorkspaceJSON) bool { return ws.Name == name }), nil
 }
 
 // handleCreateWorkspace creates a new workspace by writing namespace.yaml to GitHub.

@@ -40,10 +40,17 @@ type app struct {
 	guestMetaMu      sync.Mutex
 	guestMetaLk      map[string]*sync.Mutex
 	guestPhaseWrites map[string]int
+	guestPatchWrites map[string]int
 
 	// guestCreateMu serializes guest creation so two requests can't both pass
 	// the slot-cap check. Safe because launchpad-api runs one replica.
 	guestCreateMu sync.Mutex
+
+	// guestListLoadMu lets one request refresh the guest list while the rest wait for it.
+	guestListLoadMu sync.Mutex
+
+	// Sandboxes each visitor holds, keyed by clientIP.
+	guestCreatesLive rateLimiter
 
 	guestPhaseSem chan struct{}
 
@@ -85,6 +92,7 @@ func (a *app) forgetGuestMeta(name string) {
 	defer a.guestMetaMu.Unlock()
 	delete(a.guestMetaLk, name)
 	delete(a.guestPhaseWrites, name)
+	delete(a.guestPatchWrites, name)
 }
 
 // takeGuestPhaseWrite reports whether workspace name still has phase commits
@@ -100,6 +108,21 @@ func (a *app) takeGuestPhaseWrite(name string) bool {
 		return false
 	}
 	a.guestPhaseWrites[name]++
+	return true
+}
+
+// takeGuestPatchWrite reports whether workspace name still has connection changes left.
+// Each one is a GitHub commit and a redeploy of the sandbox's Api.
+func (a *app) takeGuestPatchWrite(name string) bool {
+	a.guestMetaMu.Lock()
+	defer a.guestMetaMu.Unlock()
+	if a.guestPatchWrites == nil {
+		a.guestPatchWrites = map[string]int{}
+	}
+	if a.guestPatchWrites[name] >= guestMaxPatchWrites {
+		return false
+	}
+	a.guestPatchWrites[name]++
 	return true
 }
 
@@ -152,6 +175,8 @@ func main() {
 		resourceCache: map[string]resourceCacheEntry{},
 		guestPhaseSem: make(chan struct{}, 4),
 		sandboxPins:   newSandboxPins(envOrDefault("LOKI_URL", "http://loki.monitoring.svc.cluster.local:3100")),
+
+		guestCreatesLive: rateLimiter{limit: guestMaxPerClient, window: guestTTL},
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

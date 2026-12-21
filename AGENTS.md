@@ -44,6 +44,7 @@ All application code lives in the repo root, with no subdirectories.
 | `guest.go` | Guest sandbox handlers under `/api/guest/` |
 | `locations.go` | `GET /api/guest/locations`, the pins for the sandbox map, read from Loki |
 | `validate.go` | Input validation for write requests |
+| `ratelimit.go` | Client IP and the per-client sandbox limit |
 | `cleanup.go` | Guest sandbox cleanup on Temporal: a durable timer workflow per sandbox, and a sweep on a one-minute schedule |
 
 ## Architecture

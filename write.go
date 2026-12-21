@@ -111,10 +111,11 @@ func (c *githubClient) deleteFile(ctx context.Context, path, message string) err
 	return nil
 }
 
-// batchFile is one file to write as part of an atomic multi-file commit.
+// batchFile is one file to write, or delete, as part of an atomic multi-file commit.
 type batchFile struct {
 	Path    string
 	Content string
+	Delete  bool
 }
 
 // upsertFilesAtomic writes multiple files in a single commit via the Git Data
@@ -161,12 +162,14 @@ func (c *githubClient) upsertFilesAtomic(ctx context.Context, files []batchFile,
 
 		treeEntries := make([]map[string]any, 0, len(files))
 		for _, f := range files {
-			treeEntries = append(treeEntries, map[string]any{
-				"path":    f.Path,
-				"mode":    "100644",
-				"type":    "blob",
-				"content": f.Content,
-			})
+			entry := map[string]any{"path": f.Path, "mode": "100644", "type": "blob"}
+			if f.Delete {
+				// A null sha is how the Git Trees API removes a path.
+				entry["sha"] = nil
+			} else {
+				entry["content"] = f.Content
+			}
+			treeEntries = append(treeEntries, entry)
 		}
 		var newTree struct {
 			SHA string `json:"sha"`
