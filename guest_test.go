@@ -118,16 +118,14 @@ func newGuestApp(repo *fakeRepo) *app {
 	gh := newGithubClient("token", "", "foo", "bar")
 	gh.client.Transport = repo
 	return &app{
-		gh:               gh,
-		resourceCache:    map[string]resourceCacheEntry{},
-		guestPhaseSem:    make(chan struct{}, 4),
-		guestCreatesLive: rateLimiter{limit: guestMaxPerClient, window: guestTTL},
+		gh:            gh,
+		resourceCache: map[string]resourceCacheEntry{},
+		guestPhaseSem: make(chan struct{}, 4),
 	}
 }
 
-func createGuest(a *app, ip, body string) *httptest.ResponseRecorder {
+func createGuest(a *app, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, "/api/guest/workspaces", strings.NewReader(body))
-	req.Header.Set("CF-Connecting-IP", ip)
 	rec := httptest.NewRecorder()
 	a.handleCreateGuestWorkspace(rec, req)
 	return rec
@@ -143,7 +141,7 @@ func patchGuest(a *app, workspace, resource, body string) *httptest.ResponseReco
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// create: names and per-client limits
+// create: names and the slot cap
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestGuestCreate_OnlyTakesNamesFromTheWordLists(t *testing.T) {
@@ -151,7 +149,7 @@ func TestGuestCreate_OnlyTakesNamesFromTheWordLists(t *testing.T) {
 	a := newGuestApp(repo)
 
 	for _, name := range []string{"", "buy-pills", "matt-sucks", "cosmic", "cosmic-taco-x", "taco-cosmic", "../launchpad", "cosmic-taco/../x", "COSMIC-TACO"} {
-		rec := createGuest(a, "203.0.113.7", `{"name":"`+name+`","kind":"Api"}`)
+		rec := createGuest(a, `{"name":"`+name+`","kind":"Api"}`)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("name %q: status = %d, want 400", name, rec.Code)
 		}
@@ -160,43 +158,12 @@ func TestGuestCreate_OnlyTakesNamesFromTheWordLists(t *testing.T) {
 		t.Fatalf("%d commits for names outside the word lists", commits)
 	}
 
-	rec := createGuest(a, "203.0.113.7", `{"name":"cosmic-taco","kind":"Api"}`)
+	rec := createGuest(a, `{"name":"cosmic-taco","kind":"Api"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("a listed name: status = %d, want 201", rec.Code)
 	}
 	if _, ok := repo.files["guest-cosmic-taco/guest.yaml"]; !ok {
 		t.Fatal("the sandbox was not committed")
-	}
-}
-
-func TestGuestCreate_LimitsLiveSandboxesPerClient(t *testing.T) {
-	repo := &fakeRepo{files: map[string]string{}}
-	a := newGuestApp(repo)
-
-	for _, name := range []string{"cosmic-taco", "golden-llama"} {
-		if rec := createGuest(a, "203.0.113.7", `{"name":"`+name+`","kind":"Api"}`); rec.Code != http.StatusCreated {
-			t.Fatalf("%s: status = %d, want 201", name, rec.Code)
-		}
-	}
-	callsBefore, commitsBefore := repo.counts()
-	if rec := createGuest(a, "203.0.113.7", `{"name":"neon-wizard","kind":"Api"}`); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("a third sandbox for one client: status = %d, want 429", rec.Code)
-	}
-	if calls, commits := repo.counts(); calls != callsBefore || commits != commitsBefore {
-		t.Fatal("the refused create still called GitHub")
-	}
-	if rec := createGuest(a, "203.0.113.8", `{"name":"neon-wizard","kind":"Api"}`); rec.Code != http.StatusCreated {
-		t.Fatalf("another client: status = %d, want 201", rec.Code)
-	}
-}
-
-func TestGuestCreate_AFailedCreateDoesNotCount(t *testing.T) {
-	a := newGuestApp(&fakeRepo{files: map[string]string{}})
-	for range guestMaxPerClient + 1 {
-		createGuest(a, "203.0.113.7", `{"name":"not-listed","kind":"Api"}`)
-	}
-	if rec := createGuest(a, "203.0.113.7", `{"name":"cosmic-taco","kind":"Api"}`); rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want 201 after only failed attempts", rec.Code)
 	}
 }
 
@@ -210,8 +177,7 @@ func TestGuestCreate_ConcurrentCreatesStayInsideTheCapAndSlots(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// A different client each, so only the global cap can refuse them.
-			codes[i] = createGuest(a, fmt.Sprintf("203.0.113.%d", i), `{"name":"cosmic-`+word+`","kind":"Api"}`).Code
+			codes[i] = createGuest(a, `{"name":"cosmic-`+word+`","kind":"Api"}`).Code
 		}()
 	}
 	wg.Wait()

@@ -138,13 +138,6 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 	a.guestCreateMu.Lock()
 	defer a.guestCreateMu.Unlock()
 
-	// Without these, one client could fill every slot and keep the demo from everyone else.
-	ip := clientIP(r)
-	if a.guestCreatesLive.full(ip) {
-		http.Error(w, fmt.Sprintf("you already have %d sandboxes running - try again when one expires", guestMaxPerClient), http.StatusTooManyRequests)
-		return
-	}
-
 	existing, err := a.loadGuestWorkspaces(ctx)
 	if err != nil {
 		slog.Error("create guest workspace: check cap", "err", err)
@@ -246,7 +239,6 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 		CreatedAt: now.Format(time.RFC3339),
 		ExpiresAt: now.Add(guestTTL).Format(time.RFC3339),
 	}
-	a.guestCreatesLive.add(ip)
 	a.invalidateWorkspacesCache()
 	// Seed the guest list with the new workspace rather than refetching. GitHub's
 	// root listing can lag a fresh directory, which would free this slot for the

@@ -49,9 +49,6 @@ type app struct {
 	// guestListLoadMu lets one request refresh the guest list while the rest wait for it.
 	guestListLoadMu sync.Mutex
 
-	// Sandboxes each visitor holds, keyed by clientIP.
-	guestCreatesLive rateLimiter
-
 	guestPhaseSem chan struct{}
 
 	// Seconds from a guest's Build click to the whole demo ready, keyed by workspace.
@@ -175,8 +172,6 @@ func main() {
 		resourceCache: map[string]resourceCacheEntry{},
 		guestPhaseSem: make(chan struct{}, 4),
 		sandboxPins:   newSandboxPins(envOrDefault("LOKI_URL", "http://loki.monitoring.svc.cluster.local:3100")),
-
-		guestCreatesLive: rateLimiter{limit: guestMaxPerClient, window: guestTTL},
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

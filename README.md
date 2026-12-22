@@ -51,15 +51,12 @@ Guest resources share one SPIRE trust anchor and the same cluster but get isolat
 
 Contributor endpoints require a valid JWT from Azure Entra ID, validated against the JWKS endpoint. Guest endpoints are unauthenticated but capped: 5 active sandboxes, one demo each.
 
-Each sandbox and each visitor has limits too. The numbers are constants in `ratelimit.go` and `guest.go`. Traefik rate-limits requests per visitor before they reach the API.
+Each sandbox has limits too. The numbers are constants in `guest.go`. Traefik rate-limits requests per visitor before they reach the API.
 
 | Limit | Value |
 |---|---|
-| Sandboxes one client runs at once | 2 |
 | Connection changes per sandbox | 6 commits |
 | Phase records per sandbox | 20 commits |
-
-The client IP is Cloudflare's `CF-Connecting-IP` header. Cloudflare replaces any value a client sends. `X-Forwarded-For` is ignored.
 
 A sandbox name is one word from each of two lists in `guest.go`. The Launchpad UI holds the same lists, so a new word goes in both.
 
