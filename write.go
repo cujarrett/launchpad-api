@@ -33,6 +33,13 @@ func (c *githubClient) createFile(ctx context.Context, path, message, content st
 	})
 }
 
+// commitIdentity is the homelab-workspaces-deployer GitHub App.
+// GitHub finds the logo beside a commit by this email address.
+var commitIdentity = map[string]string{
+	"name":  "launchpad",
+	"email": "344521357+homelab-workspaces-deployer[bot]@users.noreply.github.com",
+}
+
 // editFile changes a file through edit, which gets nil when there is no file yet.
 // GitHub refuses a write when the file moved on, for example after a CI deploy.
 // The loop then reads the new version and applies the same change to that.
@@ -46,7 +53,7 @@ func (c *githubClient) editFile(ctx context.Context, path, message string, edit 
 		time.Sleep(time.Duration(attempt) * 300 * time.Millisecond)
 		body := map[string]any{
 			"message":   message,
-			"committer": map[string]string{"name": "launchpad", "email": "launchpad@homelab"},
+			"committer": commitIdentity,
 		}
 		var file ghFileResponse
 		var old, changed []byte
@@ -83,12 +90,9 @@ func (c *githubClient) deleteFile(ctx context.Context, path, message string) err
 	}
 
 	body := map[string]any{
-		"message": message,
-		"sha":     sha,
-		"committer": map[string]string{
-			"name":  "launchpad",
-			"email": "launchpad@homelab",
-		},
+		"message":   message,
+		"sha":       sha,
+		"committer": commitIdentity,
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -191,13 +195,12 @@ func (c *githubClient) upsertFilesAtomic(ctx context.Context, files []batchFile,
 		newCommitURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/git/commits", c.owner, c.repo)
 		// Without an explicit author/committer, GitHub attributes the commit to
 		// whoever owns the PAT (a personal account here) instead of this bot identity.
-		committer := map[string]string{"name": "launchpad", "email": "launchpad@homelab"}
 		if err := c.apiJSON(ctx, http.MethodPost, newCommitURL, map[string]any{
 			"message":   message,
 			"tree":      newTree.SHA,
 			"parents":   []string{baseCommitSHA},
-			"author":    committer,
-			"committer": committer,
+			"author":    commitIdentity,
+			"committer": commitIdentity,
 		}, &newCommit); err != nil {
 			return fmt.Errorf("create commit: %w", err)
 		}
