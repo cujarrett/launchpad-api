@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -126,14 +127,16 @@ func (a *authMiddleware) requireAuth(next http.Handler) http.Handler {
 // requireContributor checks the request context for the Contributor App Role.
 // Returns false and writes 403 if the role is absent.
 func requireContributor(w http.ResponseWriter, r *http.Request) bool {
-	roles, _ := r.Context().Value(rolesKey).([]string)
-	for _, role := range roles {
-		if role == "Contributor" {
-			return true
-		}
+	if isContributor(r) {
+		return true
 	}
 	http.Error(w, "forbidden: Contributor role required", http.StatusForbidden)
 	return false
+}
+
+func isContributor(r *http.Request) bool {
+	roles, _ := r.Context().Value(rolesKey).([]string)
+	return slices.Contains(roles, "Contributor")
 }
 
 func (a *authMiddleware) validateToken(raw string) ([]string, error) {

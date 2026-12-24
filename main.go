@@ -391,6 +391,7 @@ func (a *app) handleStatusWatch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	contributor := isContributor(r)
 	ch := a.bcast.subscribe()
 	defer a.bcast.unsubscribe(ch)
 
@@ -405,6 +406,9 @@ func (a *app) handleStatusWatch(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, ": heartbeat\n\n")
 			flusher.Flush()
 		case s := <-ch:
+			if !contributor {
+				s = publicStatus(s)
+			}
 			data, err := json.Marshal(s)
 			if err != nil {
 				continue

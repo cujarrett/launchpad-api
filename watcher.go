@@ -278,6 +278,15 @@ func scrubMessage(msg string) string {
 	return accountIDPattern.ReplaceAllString(msg, "(account hidden)")
 }
 
+// publicStatus is what a visitor sees. Error text goes to Contributors only.
+// Sandboxes keep theirs, because their build map reads what is still starting.
+func publicStatus(s ResourceStatus) ResourceStatus {
+	if !strings.HasPrefix(s.Workspace, guestPrefix) {
+		s.Message = ""
+	}
+	return s
+}
+
 // composedKinds lists what Crossplane made for an XR. Names are left out, because they
 // carry generated IDs a guest has no use for.
 // Cloud kinds are prefixed, so "AWS Role" and a Kubernetes "Role" read differently.
