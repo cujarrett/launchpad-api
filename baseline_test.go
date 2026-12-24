@@ -36,6 +36,9 @@ func TestGuestBaseline(t *testing.T) {
 	if rec := ask(); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"Cache":3}` {
 		t.Errorf("got %d %s, want 200 {\"Cache\":3}", rec.Code, rec.Body.String())
 	}
+	if got := ask().Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Errorf("Access-Control-Allow-Origin = %q, want *", got)
+	}
 	if gotPath != "/api/v1/query" || gotQuery != storeBaselineQuery {
 		t.Errorf("asked Prometheus %s %q", gotPath, gotQuery)
 	}
