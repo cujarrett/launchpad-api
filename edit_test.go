@@ -51,7 +51,12 @@ func TestEditXR_TouchesOnlyWhatChanged(t *testing.T) {
 		"nested":          {map[string]any{"sqlRef": map[string]any{"name": "bar-sql"}}, "      name: foo-sql", "      name: bar-sql"},
 		"add a block":     {map[string]any{"cache": map[string]any{"enabled": true}}, "      - {host: api.example.com}\n", "      - {host: api.example.com}\n    cache:\n      enabled: true\n"},
 		"remove a block":  {map[string]any{"sqlRef": nil}, "    sqlRef:\n      # shared with the reports job\n      name: foo-sql\n      backend: private-cloud\n", ""},
-		"already gone":    {map[string]any{"topicRef": nil}, "", ""},
+		"add to a list": {
+			map[string]any{"consumes": []any{map[string]any{"host": "api.example.com"}, map[string]any{"host": "foo.example.com", "port": 8443.0}}},
+			"      - {host: api.example.com}\n",
+			"      - {host: api.example.com}\n      - host: foo.example.com\n        port: 8443\n",
+		},
+		"already gone": {map[string]any{"topicRef": nil}, "", ""},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -74,7 +79,6 @@ func TestEditXR_Refuses(t *testing.T) {
 	}{
 		"the image, which CI owns":         {editSample, map[string]any{"image": "evil"}},
 		"another workspace":                {editSample, map[string]any{"namespace": "bar"}},
-		"who may call the API":             {editSample, map[string]any{"provides": []any{}}},
 		"a smaller disk":                   {sql, map[string]any{"storageSize": "5Gi"}},
 		"a required setting being removed": {sql, map[string]any{"storageSize": nil}},
 		"text that breaks the file":        {editSample, map[string]any{"readinessCheckPath": "\n\tfoo"}},

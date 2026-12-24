@@ -94,7 +94,7 @@ The actual write handlers are in `workspaces.go`, `edit.go` and `guest.go` - thi
 
 Handles `PATCH /api/workspaces/{name}/resources/{resource}`. The body holds only the settings that changed. `null` removes a setting.
 
-- **Allowed settings:** `editableParams` lists them per kind. Anything else gets a 422. Image and repo belong to CI, so they are not on the list.
+- **Allowed settings:** `editableParams` lists them per kind. Anything else gets a 422. The image belongs to CI, so it is not on the list.
 - **Merging:** `editXR` changes the settings in the parsed file and writes it back. Comments and every other setting survive. The first save can tidy the file's spacing.
 - **Storage:** `checkStorage` refuses a smaller size, because a volume can't shrink.
 - **Commit message:** it names the settings, such as `chore(my-vinyl): change replicas on my-vinyl-api`.

@@ -18,23 +18,25 @@ import (
 )
 
 // editableParams lists the settings a Contributor can change on a running resource.
-// Every other setting is fixed at create, set by CI, or owned by the YAML file.
+// Every other setting is fixed at create, set by CI, or kept out of the form.
 // The schema endpoint marks these fields, so the form and this check always agree.
 var editableParams = map[string][]string{
 	"Api": {
 		"size", "replicas", "port", "host", "readinessCheckPath", "metricsPort", "cache",
 		"sqlRef", "nosqlRef", "objectStorageRefs", "topicRef", "subscriptionRef", "workflowSpaceRef",
+		"managedSecretRefs", "consumes", "provides", "slo", "configFrom", "callsClusterApi", "repo",
 	},
-	"Spa":            {"size", "replicas", "host", "contentSecurityPolicy"},
+	"Spa":            {"size", "replicas", "host", "contentSecurityPolicy", "apiProxies", "repo"},
 	"Sql":            {"size", "storageSize", "consumerServiceAccounts"},
 	"NoSql":          {"dataRetention"},
 	"ObjectStorage":  {"dataRetention"},
-	"Wordpress":      {"size", "replicas", "host", "storageSize", "dbStorageSize"},
+	"Wordpress":      {"size", "replicas", "host", "storageSize", "dbStorageSize", "consumes"},
 	"Topic":          {"subjects", "retention", "maxAge"},
 	"Subscription":   {"filterSubject", "deliverPolicy", "ackPolicy"},
 	"WorkflowSpace":  {"description", "retention"},
-	"GraphApi":       {"size", "replicas"},
-	"FederatedGraph": {"host", "replicas"},
+	"GraphApi":       {"size", "replicas", "graph", "slo"},
+	"FederatedGraph": {"host", "replicas", "graphRef"},
+	"ManagedSecret":  {"keys", "dataRetention"},
 }
 
 // editError is a refusal the person editing can act on, so its text goes in the response.
@@ -167,12 +169,52 @@ func mergeNode(target *yaml.Node, patch map[string]any) error {
 			}
 			continue
 		}
+		if list, ok := value.([]any); ok && old.Kind == yaml.SequenceNode {
+			if err := mergeList(old, list); err != nil {
+				return err
+			}
+			continue
+		}
 		comment := old.LineComment
 		if err := old.Encode(value); err != nil {
 			return err
 		}
 		old.LineComment = comment
 	}
+	return nil
+}
+
+// mergeList replaces a list. Entries that stay the same keep their comments and layout.
+func mergeList(target *yaml.Node, list []any) error {
+	kept := make(map[string][]*yaml.Node)
+	for _, node := range target.Content {
+		var value any
+		if err := node.Decode(&value); err != nil {
+			return err
+		}
+		text, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		kept[string(text)] = append(kept[string(text)], node)
+	}
+	entries := make([]*yaml.Node, 0, len(list))
+	for _, value := range list {
+		text, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		if same := kept[string(text)]; len(same) > 0 {
+			entries, kept[string(text)] = append(entries, same[0]), same[1:]
+			continue
+		}
+		node := &yaml.Node{}
+		if err := node.Encode(value); err != nil {
+			return err
+		}
+		entries = append(entries, node)
+	}
+	target.Content = entries
 	return nil
 }
 
