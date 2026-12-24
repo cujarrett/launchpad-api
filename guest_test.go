@@ -449,3 +449,27 @@ func TestDeleteGuestWorkspaceFiles_IsOneCommitAndSafeToRepeat(t *testing.T) {
 		t.Fatal("the deleted sandbox's resources are still cached")
 	}
 }
+
+func TestLoadGuestWorkspaces_BuildSeconds(t *testing.T) {
+	clicked := time.Now().UTC().Truncate(time.Second)
+	meta := "createdAt: \"" + clicked.Format(time.RFC3339) + "\"\nslot: demo1\nphaseTimes:\n  \"0\": \"" + clicked.Format(time.RFC3339) + "\"\n"
+	done := "doneAt: \"" + clicked.Add(32*time.Second).Format(time.RFC3339) + "\"\n"
+	for name, tc := range map[string]struct {
+		yaml string
+		want int
+	}{
+		"still building": {meta, 0},
+		"finished":       {meta + done, 32},
+	} {
+		repo := &fakeRepo{files: map[string]string{}}
+		repo.addGuest("guest-cosmic-taco", "demo1")
+		repo.files["guest-cosmic-taco/guest.yaml"] = tc.yaml
+		guests, err := newGuestApp(repo).loadGuestWorkspaces(context.Background())
+		if err != nil || len(guests) != 1 {
+			t.Fatalf("%s: guests = %+v, err = %v", name, guests, err)
+		}
+		if guests[0].BuildSeconds != tc.want {
+			t.Errorf("%s: BuildSeconds = %d, want %d", name, guests[0].BuildSeconds, tc.want)
+		}
+	}
+}

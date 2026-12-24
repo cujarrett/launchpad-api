@@ -90,6 +90,19 @@ type guestWorkspaceJSON struct {
 	Slot      string `json:"slot"`
 	CreatedAt string `json:"createdAt"`
 	ExpiresAt string `json:"expiresAt"`
+	// BuildSeconds is the time from the Build click to live. Left out until the build finishes.
+	BuildSeconds int `json:"buildSeconds,omitempty"`
+}
+
+// buildTime is the time from the Build click (phase 0) to done.
+// The server stamps both times, so a browser cannot choose them.
+func buildTime(clickedAt, doneAt string) (time.Duration, bool) {
+	start, err1 := time.Parse(time.RFC3339, clickedAt)
+	end, err2 := time.Parse(time.RFC3339, doneAt)
+	if err1 != nil || err2 != nil || !end.After(start) {
+		return 0, false
+	}
+	return end.Sub(start), true
 }
 
 // handleListGuestWorkspaces returns all live guest workspaces with expiry info.
@@ -737,12 +750,10 @@ type guestReady struct {
 	seconds float64
 }
 
-// recordGuestReady keeps the time from the Build click (phase 0) to done.
-// The server stamps both times, so a browser cannot choose them.
+// recordGuestReady keeps the build time of a finished sandbox for the metrics page.
 func (a *app) recordGuestReady(ctx context.Context, workspaceName, clickedAt, doneAt string) {
-	start, err1 := time.Parse(time.RFC3339, clickedAt)
-	end, err2 := time.Parse(time.RFC3339, doneAt)
-	if err1 != nil || err2 != nil || !end.After(start) {
+	took, ok := buildTime(clickedAt, doneAt)
+	if !ok {
 		return
 	}
 	entries, err := a.gh.listDir(ctx, workspaceName)
@@ -761,7 +772,7 @@ func (a *app) recordGuestReady(ctx context.Context, workspaceName, clickedAt, do
 	if a.readyTimes == nil {
 		a.readyTimes = map[string]guestReady{}
 	}
-	a.readyTimes[workspaceName] = guestReady{demo: demo, seconds: end.Sub(start).Seconds()}
+	a.readyTimes[workspaceName] = guestReady{demo: demo, seconds: took.Seconds()}
 }
 
 // writeGuestReady writes one gauge per workspace that has finished a build.
@@ -842,8 +853,10 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 			}
 
 			var meta struct {
-				CreatedAt string `yaml:"createdAt"`
-				Slot      string `yaml:"slot"`
+				CreatedAt  string            `yaml:"createdAt"`
+				Slot       string            `yaml:"slot"`
+				PhaseTimes map[string]string `yaml:"phaseTimes"`
+				DoneAt     string            `yaml:"doneAt"`
 			}
 			if err := yaml.Unmarshal(metaContent, &meta); err != nil {
 				slog.Warn("parse guest meta", "workspace", name, "err", err)
@@ -856,11 +869,13 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 				return
 			}
 
+			took, _ := buildTime(meta.PhaseTimes["0"], meta.DoneAt)
 			entriesOut[idx] = &guestWorkspaceJSON{
-				Name:      name,
-				Slot:      meta.Slot,
-				CreatedAt: meta.CreatedAt,
-				ExpiresAt: t.Add(guestTTL).Format(time.RFC3339),
+				Name:         name,
+				Slot:         meta.Slot,
+				CreatedAt:    meta.CreatedAt,
+				ExpiresAt:    t.Add(guestTTL).Format(time.RFC3339),
+				BuildSeconds: int(took.Seconds()),
 			}
 		}(i, e.Name)
 	}
