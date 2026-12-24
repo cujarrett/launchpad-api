@@ -124,12 +124,12 @@ func (a *app) handleGuestCleanup(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	desc, err := a.temporal.DescribeWorkflowExecution(ctx, cleanupWorkflowID(name), "")
+	desc, err := a.temporal.DescribeWorkflow(ctx, cleanupWorkflowID(name), "")
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	info := desc.GetWorkflowExecutionInfo()
+	info := desc.RawResponse.GetWorkflowExecutionInfo()
 	writeJSON(w, map[string]string{
 		"workflowId": cleanupWorkflowID(name),
 		"namespace":  envOrDefault("TEMPORAL_NAMESPACE", "default"),
