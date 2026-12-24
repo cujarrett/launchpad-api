@@ -43,6 +43,8 @@ All application code lives in the repo root, with no subdirectories.
 | `sse_ticket.go` | Short-lived, single-use tickets that let the browser open the SSE stream |
 | `guest.go` | Guest sandbox handlers under `/api/guest/` |
 | `locations.go` | `GET /api/guest/locations`, the pins for the sandbox map, read from Loki |
+| `baseline.go` | `GET /api/guest/baseline`, the usual latency of each data store, read from Prometheus |
+| `series.go` | Query and refresh loop, shared by the two files above |
 | `validate.go` | Input validation for write requests |
 | `cleanup.go` | Guest sandbox cleanup on Temporal: a durable timer workflow per sandbox, and a sweep on a one-minute schedule |
 
@@ -72,6 +74,7 @@ The API is a thin stateless layer between the Launchpad SPA, GitHub, and Kuberne
 | `POST` | `/api/status/watch/ticket` | Bearer token | Trade the token for a single-use SSE ticket |
 | `GET` | `/metrics` | none | Prometheus metrics |
 | `GET` | `/api/guest/locations` | none | Pins for the sandbox map on the Launchpad home page |
+| `GET` | `/api/guest/baseline` | none | Median round trip to each data store over 7 days, for the app demo |
 | `GET`, `POST`, `PATCH` | `/api/guest/workspaces/...` | none, capped | Guest sandbox routes. The caps are in [README → Guest sandbox](./README.md#guest-sandbox) |
 
 ## Environment Variables

@@ -60,7 +60,8 @@ type app struct {
 	metricsMu   sync.Mutex
 	metricsLast []byte
 
-	sandboxPins *sandboxPins
+	sandboxPins   *sandboxPins
+	storeBaseline *storeBaseline
 
 	// temporal runs guest cleanup. Nil when TEMPORAL_ADDRESS is unset, as in local dev.
 	temporal client.Client
@@ -172,6 +173,7 @@ func main() {
 		resourceCache: map[string]resourceCacheEntry{},
 		guestPhaseSem: make(chan struct{}, 4),
 		sandboxPins:   newSandboxPins(envOrDefault("LOKI_URL", "http://loki.monitoring.svc.cluster.local:3100")),
+		storeBaseline: newStoreBaseline(envOrDefault("PROMETHEUS_URL", "http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090")),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -193,7 +195,8 @@ func main() {
 	}
 	a.temporal = tc
 	go auth.tickets.startSweeper(ctx)
-	go a.sandboxPins.run(ctx)
+	go keepFresh(ctx, "sandbox pins", a.sandboxPins.refresh)
+	go keepFresh(ctx, "store baseline", a.storeBaseline.refresh)
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/workspaces", a.handleListWorkspaces)
@@ -215,6 +218,7 @@ func main() {
 	// Guest endpoints - no auth required; registered before the catch-all.
 	mux.HandleFunc("GET /api/guest/workspaces", a.handleListGuestWorkspaces)
 	mux.HandleFunc("GET /api/guest/locations", a.handleGuestLocations)
+	mux.HandleFunc("GET /api/guest/baseline", a.handleGuestBaseline)
 	mux.HandleFunc("POST /api/guest/workspaces", a.handleCreateGuestWorkspace)
 	mux.HandleFunc("POST /api/guest/workspaces/{name}/resources/batch", a.handleCreateGuestResourceBatch)
 	mux.HandleFunc("PATCH /api/guest/workspaces/{name}/resources/{resource}", a.handlePatchGuestResource)

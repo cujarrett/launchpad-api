@@ -8,11 +8,11 @@ import (
 	"testing"
 )
 
-func lokiResult(series string) string {
+func seriesResult(series string) string {
 	return `{"status":"success","data":{"resultType":"vector","result":[` + series + `]}}`
 }
 
-func lokiSeries(lat, lon string) string {
+func lokiPin(lat, lon string) string {
 	return `{"metric":{"request_Cf_Iplatitude":"` + lat + `","request_Cf_Iplongitude":"` + lon + `"},"value":[1,"1"]}`
 }
 
@@ -43,11 +43,11 @@ func TestSandboxPins_RefreshRoundsAndDropsRepeats(t *testing.T) {
 	var gotPath, gotQuery string
 	loki := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotQuery = r.URL.Path, r.URL.Query().Get("query")
-		_, _ = w.Write([]byte(lokiResult(
-			lokiSeries("41.88", "-87.63") + "," +
-				lokiSeries("41.91", "-87.61") + "," +
-				lokiSeries("30.26715", "-97.74306") + "," +
-				lokiSeries("abc", "-97.7"),
+		_, _ = w.Write([]byte(seriesResult(
+			lokiPin("41.88", "-87.63") + "," +
+				lokiPin("41.91", "-87.61") + "," +
+				lokiPin("30.26715", "-97.74306") + "," +
+				lokiPin("abc", "-97.7"),
 		)))
 	}))
 	defer loki.Close()
@@ -73,7 +73,7 @@ func TestSandboxPins_FailedRefreshKeepsLastPins(t *testing.T) {
 			http.Error(w, "down", http.StatusInternalServerError)
 			return
 		}
-		_, _ = w.Write([]byte(lokiResult(lokiSeries("41.88", "-87.63"))))
+		_, _ = w.Write([]byte(seriesResult(lokiPin("41.88", "-87.63"))))
 	}))
 	defer loki.Close()
 
@@ -101,7 +101,7 @@ func TestGuestLocations_UnavailableUntilFirstRefresh(t *testing.T) {
 
 func TestGuestLocations_NoLaunchesIsAnEmptyList(t *testing.T) {
 	loki := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(lokiResult("")))
+		_, _ = w.Write([]byte(seriesResult("")))
 	}))
 	defer loki.Close()
 

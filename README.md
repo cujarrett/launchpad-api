@@ -100,6 +100,7 @@ curl http://localhost:8080/healthz
 | `GUEST_IMAGE` | no | Container image for guest API deployments |
 | `GUEST_SPA_IMAGE` | no | Container image for guest SPA deployments |
 | `LOKI_URL` | no | Loki base URL for the sandbox map pins (default `http://loki.monitoring.svc.cluster.local:3100`). For local dev, port-forward Loki and set `http://localhost:3100`. |
+| `PROMETHEUS_URL` | no | Prometheus base URL for the data store baseline (default `http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090`). For local dev, port-forward Prometheus and set `http://localhost:9090`. |
 
 To rotate the cluster's PAT, run this. It opens GitHub, prompts for the new value, checks it, then restarts the API.
 

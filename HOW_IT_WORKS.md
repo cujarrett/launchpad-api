@@ -155,10 +155,21 @@ Each guest workspace runs one demo. The guest picks it before the sandbox exists
 - **Source:** Alloy labels each US sandbox launch in Traefik's access log as `log_type="sandbox"`. The line carries the location Cloudflare adds to the request.
 - **Query:** one fixed LogQL query over the last 365 days. Nothing from a request reaches it.
 - **Privacy:** pins are rounded to one decimal place (about 11 km) and carry no counts.
-- **Refresh:** a background goroutine asks Loki at startup and then every 5 minutes, so a request only reads memory. A failed refresh keeps the last good pins and retries after a minute.
+- **Refresh:** `keepFresh` in `series.go` asks Loki at startup and then every 5 minutes, so a request only reads memory. A failed refresh keeps the last good pins and retries after a minute.
 - **Before the first refresh:** the endpoint answers 503 and the map stays hidden.
 
-**Key symbols**: `sandboxPinsQuery`, `sandboxPinsRefresh`, `sandboxPins.refresh`, `roundedPin`, `handleGuestLocations`
+**Key symbols**: `sandboxPinsQuery`, `sandboxPins.refresh`, `roundedPin`, `handleGuestLocations`
+
+### `baseline.go` - The usual speed of each data store
+
+`GET /api/guest/baseline` serves the usual round trip to each data store in milliseconds, such as `{"Cache": 3}`. The app demo shows it beside the guest's own numbers.
+
+- **Source:** demo-api serves `demo_store_round_trip_seconds` for each store it reaches, and Prometheus scrapes it.
+- **Query:** one fixed PromQL query for the median sandbox over the last 7 days. Nothing from a request reaches it.
+- **Refresh:** `keepFresh`, the same as the sandbox map.
+- **Before the first refresh:** the endpoint answers 503 and the demo leaves the usual time out.
+
+**Key symbols**: `storeBaselineQuery`, `storeBaseline.refresh`, `keepFresh`, `querySeries`, `handleGuestBaseline`
 
 ### `watcher.go` - The eyes on the cluster
 

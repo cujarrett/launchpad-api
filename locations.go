@@ -2,13 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"log/slog"
 	"math"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"sync"
@@ -22,13 +17,9 @@ import (
 //   - US only, because Alloy keeps only US visitors
 //   - rounded to one decimal, about 11 km
 //   - no counts
-const (
-	sandboxPinsRefresh = 5 * time.Minute
-	sandboxPinsRetry   = time.Minute
-
-	// Fixed text with no request input, so a visitor never chooses what Loki is asked.
-	sandboxPinsQuery = `sum by (request_Cf_Iplatitude, request_Cf_Iplongitude) (count_over_time({log_type="sandbox"} | json | request_Cf_Iplatitude!="" [365d]))`
-)
+//
+// Fixed text with no request input, so a visitor never chooses what Loki is asked.
+const sandboxPinsQuery = `sum by (request_Cf_Iplatitude, request_Cf_Iplongitude) (count_over_time({log_type="sandbox"} | json | request_Cf_Iplatitude!="" [365d]))`
 
 type sandboxPin struct {
 	Lat float64 `json:"lat"`
@@ -64,53 +55,16 @@ func (s *sandboxPins) get() []sandboxPin {
 	return s.pins
 }
 
-// run refreshes the pins at startup and then every few minutes.
-// A failed refresh keeps the last good pins and tries again sooner.
-func (s *sandboxPins) run(ctx context.Context) {
-	for {
-		wait := sandboxPinsRefresh
-		if err := s.refresh(ctx); err != nil {
-			slog.Warn("sandbox pins: refresh", "err", err)
-			wait = sandboxPinsRetry
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
-	}
-}
-
 func (s *sandboxPins) refresh(ctx context.Context) error {
-	target := s.lokiURL + "/loki/api/v1/query?" + url.Values{"query": {sandboxPinsQuery}}.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	found, err := querySeries(ctx, s.client, s.lokiURL+"/loki/api/v1/query", sandboxPinsQuery)
 	if err != nil {
-		return err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("loki returned %d", resp.StatusCode)
-	}
-
-	var body struct {
-		Data struct {
-			Result []struct {
-				Metric map[string]string `json:"metric"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
 		return err
 	}
 
 	// Rounding puts nearby launches on the same pin, so the set drops the repeats.
 	seen := map[sandboxPin]bool{}
-	for _, series := range body.Data.Result {
-		if pin, ok := roundedPin(series.Metric["request_Cf_Iplatitude"], series.Metric["request_Cf_Iplongitude"]); ok {
+	for _, one := range found {
+		if pin, ok := roundedPin(one.Metric["request_Cf_Iplatitude"], one.Metric["request_Cf_Iplongitude"]); ok {
 			seen[pin] = true
 		}
 	}
