@@ -87,10 +87,21 @@ metadata:
 spec:
   parameters:
     image: {{ .Params.image | q }}
+{{- if .Params.repo }}
+    repo: {{ .Params.repo | q }}
+{{- end }}
     host: {{ .Params.host | q }}
     replicas: {{ or .Params.replicas 1 | q }}
+{{- if .Params.size }}
+    size: {{ .Params.size | q }}
+{{- end }}
 {{- if .Params.contentSecurityPolicy }}
     contentSecurityPolicy: {{ .Params.contentSecurityPolicy | q }}
+{{- end }}
+{{- if .Params.proxiedApi }}
+    apiProxies:
+      - path: /api/
+        app: {{ .Params.proxiedApi | q }}
 {{- end }}
 `
 
@@ -107,8 +118,17 @@ metadata:
 spec:
   parameters:
     image: {{ .Params.image | q }}
+{{- if .Params.repo }}
+    repo: {{ .Params.repo | q }}
+{{- end }}
     port: {{ or .Params.port 8080 | q }}
+{{- if .Params.metricsPort }}
+    metricsPort: {{ .Params.metricsPort | q }}
+{{- end }}
     replicas: {{ or .Params.replicas 1 | q }}
+{{- if .Params.size }}
+    size: {{ .Params.size | q }}
+{{- end }}
 {{- if .Params.host }}
     host: {{ .Params.host | q }}
 {{- end }}
@@ -144,6 +164,14 @@ spec:
 {{- if .Params.workflowSpaceRef }}
     workflowSpaceRef:
       name: {{ .Params.workflowSpaceRef | q }}
+{{- end }}
+{{- if .Params.callerSpa }}
+    provides:
+      - name: demo
+        auth: mesh
+        allowedCallers:
+          - namespace: {{ .Params.namespace | q }}
+            app: {{ .Params.callerSpa | q }}
 {{- end }}
 `
 

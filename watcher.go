@@ -35,6 +35,11 @@ type ResourceStatus struct {
 	Synced    bool   `json:"synced"`
 	Ready     bool   `json:"ready"`
 	Message   string `json:"message,omitempty"`
+	Host      string `json:"host,omitempty"`
+	// ChangedAt is when Argo CD last applied a change to this resource from Git.
+	ChangedAt string `json:"changedAt,omitempty"`
+	// ReadyAt is when the cluster saw this resource become ready.
+	ReadyAt string `json:"readyAt,omitempty"`
 	// Deleted tells open pages to drop a pod. Without it a replaced pod lingers on screen.
 	Deleted bool `json:"deleted,omitempty"`
 	// Composed is the kind of each resource the platform made for this XR.
@@ -202,7 +207,7 @@ func extractStatus(obj *unstructured.Unstructured, kind string) *ResourceStatus 
 	conditions, _, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
 
 	var synced, ready bool
-	var message string
+	var message, readyAt string
 
 	for _, c := range conditions {
 		cm, ok := c.(map[string]interface{})
@@ -221,11 +226,16 @@ func extractStatus(obj *unstructured.Unstructured, kind string) *ResourceStatus 
 			}
 		case "Ready":
 			ready = s == "True"
+			if ready {
+				readyAt, _ = cm["lastTransitionTime"].(string)
+			}
 			if s != "True" && msg != "" && message == "" {
 				message = msg
 			}
 		}
 	}
+
+	host, _, _ := unstructured.NestedString(obj.Object, "spec", "parameters", "host")
 
 	return &ResourceStatus{
 		Workspace: workspace,
@@ -234,8 +244,22 @@ func extractStatus(obj *unstructured.Unstructured, kind string) *ResourceStatus 
 		Synced:    synced,
 		Ready:     ready,
 		Message:   scrubMessage(message),
+		Host:      host,
+		ChangedAt: lastApplied(obj),
+		ReadyAt:   readyAt,
 		Composed:  composedKinds(obj),
 	}
+}
+
+// lastApplied reads the time Kubernetes keeps for Argo CD's own fields.
+// It moves only when a synced file changed something, so it needs no Git calls.
+func lastApplied(obj *unstructured.Unstructured) string {
+	for _, entry := range obj.GetManagedFields() {
+		if entry.Manager == "argocd-controller" && entry.Subresource == "" && entry.Time != nil {
+			return entry.Time.UTC().Format(time.RFC3339)
+		}
+	}
+	return ""
 }
 
 // The status stream is public, and cloud errors quote the resources they failed on.

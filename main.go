@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -203,6 +204,7 @@ func main() {
 	api.HandleFunc("GET /api/workspaces/{name}/resources", a.handleListResources)
 	api.HandleFunc("POST /api/workspaces", a.handleCreateWorkspace)
 	api.HandleFunc("POST /api/workspaces/{name}/resources", a.handleCreateResource)
+	api.HandleFunc("PATCH /api/workspaces/{name}/resources/{resource}", a.handleEditResource)
 	api.HandleFunc("DELETE /api/workspaces/{name}", a.handleDeleteWorkspace)
 	api.HandleFunc("DELETE /api/workspaces/{name}/resources/{resource}", a.handleDeleteResource)
 	api.HandleFunc("GET /api/workspaces/{name}/resources/{resource}/values", a.handleGetResourceValues)
@@ -330,8 +332,8 @@ func (a *app) handleCreateResource(w http.ResponseWriter, r *http.Request) {
 
 	// Ensure namespace.yaml exists for this tenant.
 	nsPath := fmt.Sprintf("%s/namespace.yaml", tenant)
-	if err := a.gh.upsertFile(ctx, nsPath, fmt.Sprintf("chore: ensure namespace for %s", tenant), RenderNamespace(tenant)); err != nil {
-		slog.Error("upsert namespace", "err", err)
+	if err := a.gh.createFile(ctx, nsPath, fmt.Sprintf("chore: ensure namespace for %s", tenant), RenderNamespace(tenant)); err != nil && !errors.Is(err, errExists) {
+		slog.Error("create namespace", "err", err)
 		http.Error(w, "failed to write namespace", http.StatusInternalServerError)
 		return
 	}
@@ -344,11 +346,17 @@ func (a *app) handleCreateResource(w http.ResponseWriter, r *http.Request) {
 
 	resourcePath := fmt.Sprintf("%s/%s.yaml", tenant, req.Name)
 	commitMsg := fmt.Sprintf("feat(%s): add %s %s", tenant, req.Kind, req.Name)
-	if err := a.gh.upsertFile(ctx, resourcePath, commitMsg, yaml); err != nil {
-		slog.Error("upsert resource", "err", err)
+	err = a.gh.createFile(ctx, resourcePath, commitMsg, yaml)
+	if errors.Is(err, errExists) {
+		http.Error(w, fmt.Sprintf("%s already exists in this workspace. Pick another name", req.Name), http.StatusConflict)
+		return
+	}
+	if err != nil {
+		slog.Error("create resource", "err", err)
 		http.Error(w, "failed to write resource", http.StatusInternalServerError)
 		return
 	}
+	a.forgetResources(tenant)
 
 	slog.Info("committed", "path", resourcePath)
 	w.WriteHeader(http.StatusAccepted)
@@ -430,6 +438,7 @@ func (a *app) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.forgetResources(tenant)
 	slog.Info("deleted", "path", path)
 	w.WriteHeader(http.StatusNoContent)
 }

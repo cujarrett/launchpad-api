@@ -5,65 +5,68 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
-// upsertFile creates or updates a file in the GitHub repo using the write token.
-// Retries once on 409 (Conflict) by re-fetching the SHA, which handles the case
-// where currentSHA returned "" due to a transient GitHub error but the file exists.
+var (
+	errNotFound = errors.New("file not found")
+	errExists   = errors.New("file already exists")
+)
+
+// upsertFile writes a file whether or not it is already there.
 func (c *githubClient) upsertFile(ctx context.Context, path, message, content string) error {
+	return c.editFile(ctx, path, message, func([]byte) ([]byte, error) { return []byte(content), nil })
+}
+
+// createFile writes a new file, or returns errExists and changes nothing.
+func (c *githubClient) createFile(ctx context.Context, path, message, content string) error {
+	return c.editFile(ctx, path, message, func(old []byte) ([]byte, error) {
+		if old != nil {
+			return nil, errExists
+		}
+		return []byte(content), nil
+	})
+}
+
+// editFile changes a file through edit, which gets nil when there is no file yet.
+// GitHub refuses a write when the file moved on, for example after a CI deploy.
+// The loop then reads the new version and applies the same change to that.
+func (c *githubClient) editFile(ctx context.Context, path, message string, edit func([]byte) ([]byte, error)) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/%s", c.owner, c.repo, path)
-	encoded := base64.StdEncoding.EncodeToString([]byte(content))
-
-	for attempt := range 2 {
-		sha := c.currentSHA(ctx, url)
-
+	var err error
+	for attempt := range 4 {
+		time.Sleep(time.Duration(attempt) * 300 * time.Millisecond)
 		body := map[string]any{
-			"message": message,
-			"content": encoded,
-			"committer": map[string]string{
-				"name":  "launchpad",
-				"email": "launchpad@homelab",
-			},
+			"message":   message,
+			"committer": map[string]string{"name": "launchpad", "email": "launchpad@homelab"},
 		}
-		if sha != "" {
-			body["sha"] = sha
-		}
-
-		raw, err := json.Marshal(body)
-		if err != nil {
+		var file ghFileResponse
+		var old, changed []byte
+		if err = c.apiJSON(ctx, http.MethodGet, url, nil, &file); err == nil {
+			body["sha"] = file.SHA
+			if old, err = base64.StdEncoding.DecodeString(strings.ReplaceAll(file.Content, "\n", "")); err != nil {
+				return err
+			}
+		} else if githubStatus(err) != http.StatusNotFound {
 			return err
 		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(raw))
-		if err != nil {
+		if changed, err = edit(old); err != nil || (old != nil && bytes.Equal(changed, old)) {
 			return err
 		}
-		c.setHeaders(req)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := c.client.Do(req)
-		if err != nil {
+		body["content"] = base64.StdEncoding.EncodeToString(changed)
+		if err = c.apiJSON(ctx, http.MethodPut, url, body, nil); githubStatus(err) != http.StatusConflict {
 			return err
 		}
-		_ = resp.Body.Close()
-
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
-			return nil
-		}
-		if resp.StatusCode == http.StatusConflict && attempt == 0 {
-			time.Sleep(300 * time.Millisecond)
-			continue
-		}
-		return fmt.Errorf("github upsert %s: status %d", path, resp.StatusCode)
 	}
-	return fmt.Errorf("github upsert %s: exhausted retries", path)
+	return err
 }
 
 // deleteFile deletes a file from the GitHub repo.
@@ -211,6 +214,23 @@ func (c *githubClient) upsertFilesAtomic(ctx context.Context, files []batchFile,
 	return fmt.Errorf("upsertFilesAtomic: exhausted retries: %w", lastErr)
 }
 
+// githubError keeps the status code, so callers can tell a conflict from an outage.
+type githubError struct {
+	status int
+	body   string
+}
+
+func (e githubError) Error() string { return fmt.Sprintf("status %d: %s", e.status, e.body) }
+
+// githubStatus returns the HTTP status behind an apiJSON error, or 0.
+func githubStatus(err error) int {
+	var e githubError
+	if errors.As(err, &e) {
+		return e.status
+	}
+	return 0
+}
+
 // apiJSON does a JSON GitHub API request and decodes the response into out
 // (if non-nil). It reads and includes the response body on error, since
 // GitHub's error messages (e.g. why a ref update or tree creation failed)
@@ -242,7 +262,7 @@ func (c *githubClient) apiJSON(ctx context.Context, method, url string, body, ou
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("status %d: %s", resp.StatusCode, string(respBody))
+		return githubError{status: resp.StatusCode, body: string(respBody)}
 	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)

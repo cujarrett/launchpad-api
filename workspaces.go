@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -329,12 +330,18 @@ func (a *app) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 
 	nsPath := fmt.Sprintf("%s/namespace.yaml", req.Name)
 	commitMsg := fmt.Sprintf("feat: create workspace %s", req.Name)
-	if err := a.gh.upsertFile(ctx, nsPath, commitMsg, RenderNamespace(req.Name)); err != nil {
+	err := a.gh.createFile(ctx, nsPath, commitMsg, RenderNamespace(req.Name))
+	if errors.Is(err, errExists) {
+		http.Error(w, "that workspace already exists", http.StatusConflict)
+		return
+	}
+	if err != nil {
 		slog.Error("create workspace", "err", err)
 		http.Error(w, "failed to create workspace", http.StatusInternalServerError)
 		return
 	}
 
+	a.invalidateWorkspacesCache()
 	slog.Info("created workspace", "name", req.Name)
 	w.WriteHeader(http.StatusCreated)
 }
@@ -379,6 +386,7 @@ func (a *app) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.invalidateWorkspacesCache()
 	slog.Info("deleted workspace", "name", name)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -404,6 +412,9 @@ func (a *app) fetchGuestMeta(ctx context.Context, workspace string) guestMeta {
 	}
 	expiry := t.Add(guestTTL)
 	var doneAt *string
+	if raw.DoneAt == "" {
+		raw.DoneAt = a.guestReadyAt(workspace, raw.CreatedAt)
+	}
 	if raw.DoneAt != "" {
 		doneAt = &raw.DoneAt
 	}

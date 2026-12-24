@@ -502,12 +502,23 @@ func TestRenderGuestDemo_FullApiDemoIsOneCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var kinds []string
+	specs := map[string]string{}
 	for _, f := range files {
 		res := parseXR([]byte(f.Content))
 		if res == nil {
 			t.Fatalf("%s does not parse as an XR", f.Path)
 		}
 		kinds = append(kinds, res.Kind)
+		specs[res.Kind] = f.Content
+	}
+	// The page's route and the API's permission only work as a pair.
+	for kind, want := range map[string]string{
+		"Spa": "apiProxies:\n      - path: /api/\n        app: \"foo-bar-api\"",
+		"Api": "- namespace: \"guest-foo-bar\"\n            app: \"foo-bar-spa\"",
+	} {
+		if !strings.Contains(specs[kind], want) {
+			t.Errorf("%s does not declare %q:\n%s", kind, want, specs[kind])
+		}
 	}
 	if got := strings.Join(kinds, ","); got != "ObjectStorage,Sql,NoSql,Spa,Api" {
 		t.Fatalf("kinds = %s, want ObjectStorage,Sql,NoSql,Spa,Api", got)

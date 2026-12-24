@@ -53,3 +53,38 @@ func TestGuestReady_SkipsMissingOrBackwardTimes(t *testing.T) {
 		t.Fatalf("recorded a bad run:\n%s", out.String())
 	}
 }
+
+func TestGuestReadyAt_ComesFromTheCluster(t *testing.T) {
+	const created = "2026-11-13T20:00:00Z"
+	status := func(kind string, ready bool, at string) ResourceStatus {
+		return ResourceStatus{Workspace: "guest-foo", Kind: kind, Name: "foo", Ready: ready, ReadyAt: at}
+	}
+	cases := map[string]struct {
+		statuses []ResourceStatus
+		want     string
+	}{
+		"finished": {
+			[]ResourceStatus{
+				status("Sql", true, "2026-11-13T20:00:22Z"),
+				status("Api", true, "2026-11-13T20:00:31Z"),
+				status("Pod", false, ""),
+			},
+			"2026-11-13T20:00:31Z",
+		},
+		"one is not ready":           {[]ResourceStatus{status("Sql", true, "2026-11-13T20:00:22Z"), status("Api", false, "")}, ""},
+		"time from an older sandbox": {[]ResourceStatus{status("Api", true, "2026-11-12T08:00:00Z")}, ""},
+		"the Api is not there yet":   {[]ResourceStatus{status("ObjectStorage", true, "2026-11-13T20:00:03Z")}, ""},
+		"nothing watched":            {nil, ""},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := &app{bcast: newBroadcaster()}
+			for _, s := range tc.statuses {
+				a.bcast.publish(s)
+			}
+			if got := a.guestReadyAt("guest-foo", created); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

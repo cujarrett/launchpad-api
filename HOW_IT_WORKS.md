@@ -2,7 +2,7 @@
 
 The Angular SPA (`launchpad`) submits a form. This binary turns that submission into a YAML file committed to GitHub. ArgoCD detects the commit, Crossplane reconciles the XR, pods start. The write path ends when the cluster has something to reconcile.
 
-The read path goes the other direction. A Kubernetes dynamic client watches all eight platform XR kinds. Status events fan out over SSE to every connected browser. The SPA's status badges update in real time.
+The read path goes the other direction. A Kubernetes dynamic client watches every platform XR kind. Status events fan out over SSE to every connected browser. The SPA's status badges update in real time.
 
 See [launchpad/HOW_IT_WORKS.md](../launchpad/HOW_IT_WORKS.md) for the Angular side.
 
@@ -15,9 +15,9 @@ Browser  →  POST /api/workspaces/{ws}/resources
               ↓
          auth.go          validate token, extract Contributor role
               ↓
-         validate.go      required fields, noNewlines injection check
+         validate.go      required fields, storage size
               ↓
-         render.go        Go template → YAML string
+         render.go        Go template → YAML string, every value quoted
               ↓
          github.go        fetch SHA → PUT to GitHub Contents API
               ↓
@@ -50,7 +50,7 @@ Validates Azure Entra ID tokens on every non-guest request. At startup, fetches 
 
 Read requests (GET) pass through without a token. If a token is present on a GET, it is still validated so that the client's role context gets attached - that's how the UI knows whether to show write controls.
 
-The SSE endpoint (`/api/status/watch`) is a special case. `EventSource` in browsers cannot set an `Authorization` header, so authenticated clients pass `?token=` as a query parameter instead.
+The SSE endpoint (`/api/status/watch`) is a special case. `EventSource` in browsers cannot set an `Authorization` header, so a signed-in client first trades its token for a ticket (`POST /api/status/watch/ticket`) and passes `?ticket=`. A ticket works once and expires after 30 seconds, so one left in a log is worthless. See `sse_ticket.go`.
 
 `requireContributor(w, r)` is called at the top of every write handler. It reads roles from request context (attached by the middleware) and returns `false` + writes 403 if the `Contributor` app role is missing.
 
@@ -80,21 +80,42 @@ For each workspace starting with `guest-`, it fetches `{workspace}/guest.yaml` (
 
 ### `write.go` - Upsert, delete, and atomic multi-file commits
 
-Contains `upsertFile` and `deleteFile` on the `githubClient`, using the Contents API - one file per call, each needing the current file's SHA (`currentSHA`, a GET before the write).
+These methods on `githubClient` use the Contents API, one file per call.
+
+- **`editFile`:** reads the file, applies a change and writes it back with the SHA it read. If someone else saved first, it reads again and reapplies.
+- **`createFile` and `upsertFile`:** both use `editFile`. `createFile` leaves an existing file alone, and the caller answers 409. `upsertFile` replaces it.
+- **`deleteFile`:** looks up the current SHA with `currentSHA`, then deletes.
 
 `upsertFilesAtomic` writes several files in a single commit via the Git Trees/Refs API instead: GET the branch ref → GET that commit's base tree → POST a new tree (files inline via `content`, no separate blob calls needed) → POST the new commit → PATCH the ref to point at it. Five sequential calls regardless of file count, but it's what lets guest resource batches (e.g. Api + Sql + NoSql in one "Create" click) land as one commit instead of N, so a partial failure can't leave the workspace half-provisioned. The five-call chain is a genuine sequential dependency in git's object model - each step needs the SHA the previous one produced - so it can't be parallelized further.
 
-The actual write handlers are in `workspaces.go` and `guest.go` - this file is purely the mechanics of base64 payloads, SHA handling, tree/commit assembly, and commit messages.
+The actual write handlers are in `workspaces.go`, `edit.go` and `guest.go` - this file is purely the mechanics of base64 payloads, SHA handling, tree/commit assembly, and commit messages.
+
+### `edit.go` - Saving a change
+
+Handles `PATCH /api/workspaces/{name}/resources/{resource}`. The body holds only the settings that changed. `null` removes a setting.
+
+- **Allowed settings:** `editableParams` lists them per kind. Anything else gets a 422. Image and repo belong to CI, so they are not on the list.
+- **Merging:** `editXR` changes the settings in the parsed file and writes it back. Comments and every other setting survive. The first save can tidy the file's spacing.
+- **Storage:** `checkStorage` refuses a smaller size, because a volume can't shrink.
+- **Commit message:** it names the settings, such as `chore(my-vinyl): change replicas on my-vinyl-api`.
+
+**Key symbols**: `editableParams`, `handleEditResource`, `editXR`, `mergeNode`, `checkStorage`, `forgetResources`
 
 ### `render.go` - YAML generation
 
-Holds one Go `text/template` per resource kind. Eight kinds: `Spa`, `Api`, `Sql`, `NoSql`, `ObjectStorage`, `Topic`, `Subscription`, `Wordpress`. Templates are compiled at init time with `template.Must`.
+Holds one Go `text/template` per resource kind. Nine kinds: `Spa`, `Api`, `Sql`, `NoSql`, `ObjectStorage`, `Topic`, `Subscription`, `Wordpress`, `WorkflowSpace`. Templates are compiled at init time with `template.Must`.
 
 `RenderResource(req writeRequest)` looks up the template by `req.Kind`, executes it with the request as data, and returns the YAML string. The request's `Params` map is accessible inside the template by key.
 
 `RenderNamespace(name)` produces the bare namespace manifest used when creating a workspace.
 
-Adding a new platform resource kind means: add a template constant here, add the kind to `validate.go`'s switch, add a case in `guest.go`'s `buildGuestParams`, and add the XRD mapping in `schema.go`. There's no single registry file - the kind is threaded through four places.
+`quote` prints every value as JSON, which is valid YAML on one line. No value can start a new setting or document.
+
+A new platform kind goes in these places.
+
+- **`watchedResources` in `watcher.go`:** live status and the form schema.
+- **A template here and a case in `validate.go`:** creating it from the form.
+- **`editableParams` in `edit.go`:** changing it from the form.
 
 **Key symbols**: `RenderResource(req writeRequest) (string, error)`, `RenderNamespace(name string) string`, `templates map[string]*template.Template`
 
@@ -102,11 +123,19 @@ Adding a new platform resource kind means: add a template constant here, add the
 
 Defines the `writeRequest` struct (the POST body shape) and validates it before anything gets rendered or written.
 
-Per-kind validation checks required fields. `Spa` requires `image` and `host`. `Api` requires `image`. `Topic` requires `streamName` and `subjects`. `Subscription` requires `topicRef`. `Sql`, `NoSql`, and `ObjectStorage` currently have no required params beyond the common fields.
+Each kind has its required fields.
 
-`noNewlines(params)` walks every string value in the params map and rejects anything containing `\n` or `\r`. This is the YAML injection guard - a newline in a template parameter would break out of the intended scalar position.
+| Kind | Required |
+|---|---|
+| `Spa` | `image`, `host` |
+| `Api` | `image` |
+| `Sql` | `storageSize`, 1Gi to 100Gi. A `public-cloud` one needs at least 20Gi |
+| `Topic` | `streamName`, `subjects` |
+| `Subscription` | `topicRef` |
+| `Wordpress` | `host` |
+| `NoSql`, `ObjectStorage` | none |
 
-**Key symbols**: `writeRequest { Workspace, Kind, Name string; Params map[string]any }`, `validate(req)`, `noNewlines(params)`
+**Key symbols**: `writeRequest { Workspace, Kind, Name string; Params map[string]any }`, `validate(req)`
 
 ### `schema.go` - Live XRD introspection
 
@@ -114,11 +143,13 @@ Serves `GET /api/schema/{kind}` by fetching the live XRD from the cluster and ex
 
 The path drilled through the XRD object is: `spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.parameters`. This is the Crossplane XRD structure - the parameters object contains the form schema the SPA needs.
 
-`handleGetResourceValues` reads an existing resource's YAML from GitHub and returns its current `spec.parameters` as JSON - this is how the edit form pre-populates with current values.
+`markEditable` adds `editable: true` to each setting the edit form may change, from the same list `edit.go` enforces.
 
-Because both endpoints depend on a live K8s client, they return 503 when running locally without a cluster.
+`handleGetResourceValues` returns a resource's current `spec.parameters` from the cluster.
 
-**Key symbols**: `kindToXRD map[string]string`, `xrdGVR`, `handleGetSchema`, `extractParametersSchema(xrd)`, `handleGetResourceValues`
+Both endpoints need a cluster, so they return 503 when running locally without one.
+
+**Key symbols**: `markEditable`, `xrdGVR`, `handleGetSchema`, `extractParametersSchema(xrd)`, `handleGetResourceValues`
 
 ### `guest.go` - The sandbox
 
@@ -128,9 +159,9 @@ The browser picks a name by combining one word from each of two lists. The API a
 
 `loadGuestWorkspaces` (the capacity/slot check on creation, `/metrics`, and the cleanup loop's shared source of truth) fetches every guest workspace's `guest.yaml` concurrently and caches the result for 3s (`app.guestListCache`) - the same invalidate-on-create/delete pattern as the workspaces cache, since it's on the critical path for every single creation.
 
-`handleCreateGuestWorkspace` writes `namespace.yaml` and `guest.yaml` concurrently (independent files, no shared tree state) rather than one after the other, then kicks off `copyDemoTLSSecretsWhenReady` in the background - the guest namespace doesn't exist yet at that point (it's still an uncommitted-to-cluster Git write awaiting an ArgoCD sync), so that retries the actual secret copy every second for up to 30s rather than blocking the response on it. There's no RBAC grant for launchpad-api to `get` namespaces directly, so readiness is inferred from the copy itself succeeding, not a separate existence check.
-
 `handleRecordGuestPhase` (`POST /api/guest/workspaces/{name}/phases`) persists UI stage-transition timestamps into `guest.yaml` - best-effort telemetry for the elapsed-time-per-stage display, not something the caller blocks on. It validates the request synchronously then does the actual GitHub read-modify-write in a background goroutine (`persistGuestPhase`), guarded by a per-workspace mutex (`app.guestMetaLk`) so concurrent phase writes to the same file serialize instead of racing a lost update.
+
+`guestReadyAt` is when a sandbox went live: the latest `readyAt` among its resources, read from the cluster. `doneAt` and `buildSeconds` use it, so the build time is right even when nobody had the page open.
 
 Temporal runs guest cleanup (`cleanup.go`).
 
@@ -138,15 +169,18 @@ Temporal runs guest cleanup (`cleanup.go`).
 - **Sweep:** the `launchpad-guest-sweep` schedule runs `GuestSweepWorkflow` every minute. It starts a cleanup workflow for any sandbox without one. It removes a workspace whose `guest.yaml` stays missing for 3 sweeps (`staleGuestSweepThreshold`), as a leftover from an interrupted delete.
 - **File deletes:** each retries up to 3 times a second apart, because GitHub's Contents API can briefly 404 the SHA lookup for a file it just listed.
 
-Guest resources are limited to `allowedGuestKinds`: Api, Spa, Sql, NoSql, ObjectStorage, Topic. Wordpress is excluded because it's too heavy. Subscription is excluded because it requires a topic reference and would complicate the zero-input sandbox UX.
+A guest picks one of two demos.
+
+- **`Api`:** an Api and a Spa with a cache, SQL, NoSQL and object storage.
+- **`WorkflowSpace`:** a WorkflowSpace and an Api that runs a workflow in it.
 
 Each guest workspace runs one demo. The guest picks it before the sandbox exists. `POST /api/guest/workspaces` with `{"name", "kind"}` writes the namespace, `guest.yaml` and every demo resource in one `upsertFilesAtomic` commit, so the 10-minute clock starts with the build. `guest.yaml` gets phase 0 stamped at the same time. `renderGuestDemo` renders the files. See `write.go`.
 
 `POST /api/guest/workspaces/{name}/resources/batch` builds a demo into an existing empty sandbox. It serves pages loaded before the picker moved, and a second build gets a 409.
 
-`buildGuestParams` auto-generates all resource parameters so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_API_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`) and derives the public host from the assigned slot.
+`buildGuestParams` auto-generates all resource parameters so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`), or `GUEST_WORKFLOW_IMAGE` (default `ghcr.io/cujarrett/demo-workflow:latest`) in the workflow demo, and derives the public host from the assigned slot. The Spa declares `apiProxies` to its Api, and the Api names the Spa in `provides`, so the page calls its API at `/api/` through the mesh.
 
-**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 5`, `allowedGuestKinds`, `guestWords1`, `guestWords2`, `guestSlots`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `buildGuestParams`, `loadGuestWorkspaces`, `copyDemoTLSSecretsWhenReady`, `persistGuestPhase`, `staleGuestSweepThreshold`
+**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 5`, `fullGuestDemo`, `renderGuestDemo`, `guestWords1`, `guestWords2`, `guestSlots`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `buildGuestParams`, `loadGuestWorkspaces`, `persistGuestPhase`, `staleGuestSweepThreshold`
 
 ### `locations.go` - The sandbox map
 
@@ -173,17 +207,26 @@ Each guest workspace runs one demo. The guest picks it before the sandbox exists
 
 ### `watcher.go` - The eyes on the cluster
 
-Opens a Kubernetes watch stream for all eight platform XR kinds. Each kind gets its own goroutine via `watchResource`. When the watch returns (network drop, API server restart), the goroutine restarts the watch after a short delay.
+Opens a Kubernetes watch stream for each platform XR kind in `watchedResources`. Each kind gets its own goroutine via `watchResource`. When the watch returns (network drop, API server restart), the goroutine restarts the watch after a short delay.
 
 Every `ADDED`, `MODIFIED`, and `DELETED` event gets processed by `extractStatus`. This reads the XR's `status.conditions` - specifically `Synced` and `Ready` conditions - and maps them to the `ResourceStatus` payload sent to browsers.
 
+The status also carries what the workspace list shows.
+
+- **`host`:** the resource's address.
+- **`readyAt`:** when Kubernetes saw the resource become ready.
+- **`changedAt`:** when Argo CD last applied a change from Git. `lastApplied` reads it from the resource itself, so it costs no GitHub call.
+- **`composed`:** the kinds of the parts the platform made.
+
+`watchPods` streams pod status the same way, for the startup steps.
+
 `ResourceStatus` is published to the broadcaster.
 
-**Key symbols**: `ResourceStatus { Workspace, Kind, Name string; Synced, Ready bool; Message string }`, `watchedResources []xrResource`, `startWatcher`, `watchResource`, `extractStatus`
+**Key symbols**: `ResourceStatus`, `watchedResources []xrResource`, `startWatcher`, `watchResource`, `extractStatus`, `lastApplied`, `watchPods`
 
 ### `broadcaster.go` - The message bus
 
-An in-memory pub-sub. Each SSE client subscribes and gets a buffered channel of size 64. On `subscribe()`, the broadcaster replays its entire cache to the new client immediately - this is why the status panel can populate without waiting for the next cluster event.
+An in-memory pub-sub. Each SSE client subscribes and gets a buffered channel with room for the whole cache plus 64 events. On `subscribe()`, the broadcaster replays its entire cache to the new client immediately - this is why the status panel can populate without waiting for the next cluster event.
 
 `publish(s)` updates the cache (keyed by `workspace/kind/name`) then sends to every subscriber. If a client's channel is full (slow reader), the event is dropped rather than blocking. No client can stall the whole system.
 
@@ -191,9 +234,9 @@ An in-memory pub-sub. Each SSE client subscribes and gets a buffered channel of 
 
 **Key symbols**: `broadcaster { clients, cache }`, `subscribe() chan ResourceStatus`, `unsubscribe(ch)`, `publish(s ResourceStatus)`
 
-### `Dockerfile` - Multi-stage arm64 build
+### `Dockerfile` - Multi-stage build
 
-Stage 1 (`builder`): `golang:1.24-alpine`, copies the whole repo, runs `go build -o launchpad-api`. Stage 2 (`runtime`): `gcr.io/distroless/static-debian12` - no shell, no package manager, no attack surface beyond the binary and CA certs.
+Stage 1 builds the binary on `golang:1.27-alpine`. Stage 2 copies it onto `ghcr.io/cujarrett/base-distroless:static-debian13`, which has no shell and no package manager.
 
 ### `justfile` - Dev automation
 
@@ -218,6 +261,6 @@ The SPA POSTs a `writeRequest` JSON body:
 { "workspace": "my-vinyl", "kind": "Api", "name": "my-vinyl-api", "params": { "image": "ghcr.io/...", "replicas": 2 } }
 ```
 
-The API validates it, renders YAML, and commits it to `homelab-workspaces/{workspace}/{name}.yaml`. Everything after that is ArgoCD and Crossplane.
+The API validates it, renders YAML, and commits it to `homelab-workspaces/{workspace}/{name}.yaml`. An edit sends only what changed, such as `{"replicas": 2}`. Everything after that is ArgoCD and Crossplane.
 
 For the full browser-side flow - auth, form generation, signal graph, SSE reconnect logic - see [launchpad/HOW_IT_WORKS.md](../launchpad/HOW_IT_WORKS.md).

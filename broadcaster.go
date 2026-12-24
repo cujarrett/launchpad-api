@@ -20,8 +20,9 @@ func newBroadcaster() *broadcaster {
 }
 
 func (b *broadcaster) subscribe() chan ResourceStatus {
-	ch := make(chan ResourceStatus, 64)
 	b.mu.Lock()
+	// Room for the whole snapshot, because a full channel drops what doesn't fit.
+	ch := make(chan ResourceStatus, len(b.cache)+64)
 	b.clients[ch] = struct{}{}
 	// Replay cached state so the client gets an immediate snapshot.
 	for _, s := range b.cache {
@@ -59,4 +60,27 @@ func (b *broadcaster) evict(workspace, kind, name string) {
 	b.mu.Lock()
 	delete(b.cache, key)
 	b.mu.Unlock()
+}
+
+// readyAt is when the last of a sandbox's resources became ready.
+// It is empty while one still isn't, or before its Api shows up. Every demo has one.
+func (b *broadcaster) readyAt(workspace string) string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	last, hasAPI := "", false
+	for _, s := range b.cache {
+		if s.Workspace != workspace || s.Kind == "Pod" {
+			continue
+		}
+		if !s.Ready {
+			return ""
+		}
+		// Kubernetes writes every time in UTC and one format, so text order is time order.
+		last = max(last, s.ReadyAt)
+		hasAPI = hasAPI || s.Kind == "Api"
+	}
+	if !hasAPI {
+		return ""
+	}
+	return last
 }

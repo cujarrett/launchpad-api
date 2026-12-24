@@ -36,6 +36,7 @@ All application code lives in the repo root, with no subdirectories.
 | `github.go` | GitHub Contents API client (list, read, write, delete files) |
 | `workspaces.go` | `GET /api/workspaces` and `GET /api/workspaces/{name}/resources` handlers |
 | `write.go` | `POST` and `DELETE` workspace/resource handlers |
+| `edit.go` | `PATCH` resource handler. Changes only the settings sent, keeps the rest of the file, and commits it to homelab-workspaces |
 | `render.go` | YAML rendering from schema + user params |
 | `schema.go` | `GET /api/schema/{kind}` handler, which returns the JSON schema for a resource kind |
 | `watcher.go` | Kubernetes dynamic client watch loop, feeds the broadcaster |
@@ -53,7 +54,7 @@ All application code lives in the repo root, with no subdirectories.
 The API is a thin stateless layer between the Launchpad SPA, GitHub, and Kubernetes.
 
 - **Read path**: handlers call the GitHub Contents API to list/read YAML files and return JSON to the SPA.
-- **Write path**: POST/DELETE handlers validate the request, render YAML, then commit the file to `homelab-workspaces` via the GitHub Contents API. ArgoCD picks up the commit and reconciles the cluster.
+- **Write path**: POST renders a new YAML file, PATCH edits lines in the existing one, and DELETE removes it. Each is one commit to `homelab-workspaces` via the GitHub Contents API. ArgoCD picks up the commit and reconciles the cluster.
 - **Status stream**: a Kubernetes dynamic client watch loop fans out resource status events to connected SSE clients via the broadcaster. GET requests are unauthenticated (read-only); write endpoints require the `Contributor` Entra app role.
 - **Auth**: JWT tokens are issued by Azure Entra ID. The middleware validates RS256 signature (JWKS from `login.microsoftonline.com`), issuer, audience (`ENTRA_API_CLIENT_ID`), and `access_as_user` scope, then extracts app roles into request context.
 
@@ -66,6 +67,7 @@ The API is a thin stateless layer between the Launchpad SPA, GitHub, and Kuberne
 | `GET` | `/api/workspaces/{name}/resources` | none | List resources in a workspace |
 | `POST` | `/api/workspaces` | Contributor | Create a workspace |
 | `POST` | `/api/workspaces/{name}/resources` | Contributor | Create a resource in a workspace |
+| `PATCH` | `/api/workspaces/{name}/resources/{resource}` | Contributor | Change settings on a resource. The body is a JSON merge patch, and `null` removes a setting |
 | `DELETE` | `/api/workspaces/{name}` | Contributor | Delete a workspace |
 | `DELETE` | `/api/workspaces/{name}/resources/{resource}` | Contributor | Delete a resource |
 | `GET` | `/api/workspaces/{name}/resources/{resource}/values` | none | Get current values for a resource |

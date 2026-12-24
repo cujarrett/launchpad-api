@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -490,12 +491,21 @@ func buildGuestParams(workspace, slot, name, kind, image string, existingFiles [
 			if base == "store" || strings.HasSuffix(base, "-store") {
 				p["objectStorageRefs"] = base
 			}
+			if base == "spa" || strings.HasSuffix(base, "-spa") {
+				p["callerSpa"] = base
+			}
 		}
 	case "Spa":
 		p["image"] = image
 		p["host"] = fmt.Sprintf("%s.mattjarrett.dev", slot)
-		// demo-spa uses inline <style>/<script> and fetches the companion API
-		// on a different subdomain - relax CSP accordingly.
+		// The page calls its API at /api/ on its own address.
+		for _, f := range existingFiles {
+			base := strings.TrimSuffix(f, ".yaml")
+			if base == "api" || strings.HasSuffix(base, "-api") {
+				p["proxiedApi"] = base
+			}
+		}
+		// demo-spa uses inline <style>/<script>, and reads its countdown from Launchpad.
 		p["contentSecurityPolicy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https://*.mattjarrett.dev; frame-ancestors 'none'; base-uri 'self';"
 	case "Sql":
 		p["backend"] = "private-cloud"
@@ -707,7 +717,7 @@ func (a *app) persistGuestPhase(ctx context.Context, workspaceName, phase string
 		raw.DoneAt = ""
 	} else if done {
 		if raw.DoneAt == "" {
-			raw.DoneAt = now
+			raw.DoneAt = cmp.Or(a.guestReadyAt(workspaceName, raw.CreatedAt), now)
 			changed = true
 		}
 	} else if phase != "" {
@@ -743,6 +753,19 @@ func (a *app) persistGuestPhase(ctx context.Context, workspaceName, phase string
 	if done {
 		a.recordGuestReady(ctx, workspaceName, raw.PhaseTimes["0"], raw.DoneAt)
 	}
+}
+
+// guestReadyAt is when the cluster saw a sandbox finish, or empty while it builds.
+// It needs no open page, so closing the tab never loses the build time.
+func (a *app) guestReadyAt(workspaceName, createdAt string) string {
+	if a.bcast == nil {
+		return ""
+	}
+	// A name can be used again, so a time from before this sandbox is not its own.
+	if t := a.bcast.readyAt(workspaceName); t > createdAt {
+		return t
+	}
+	return ""
 }
 
 type guestReady struct {
@@ -869,7 +892,7 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 				return
 			}
 
-			took, _ := buildTime(meta.PhaseTimes["0"], meta.DoneAt)
+			took, _ := buildTime(meta.PhaseTimes["0"], cmp.Or(meta.DoneAt, a.guestReadyAt(name, meta.CreatedAt)))
 			entriesOut[idx] = &guestWorkspaceJSON{
 				Name:         name,
 				Slot:         meta.Slot,

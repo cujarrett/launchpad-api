@@ -45,6 +45,7 @@ func (a *app) handleGetSchema(w http.ResponseWriter, r *http.Request) {
 	}
 
 	params := extractParametersSchema(xrd)
+	markEditable(params, kind)
 	writeJSON(w, params)
 }
 
@@ -66,6 +67,15 @@ func extractParametersSchema(xrd *unstructured.Unstructured) map[string]any {
 		"properties", "parameters",
 	)
 	return params
+}
+
+// markEditable flags the settings handleEditResource accepts, so the form offers only those.
+func markEditable(params map[string]any, kind string) {
+	for _, key := range editableParams[kind] {
+		if field, ok, _ := nestedMap(params, "properties", key); ok {
+			field["editable"] = true
+		}
+	}
 }
 
 // nestedMap walks a chain of keys through nested map[string]any values.
