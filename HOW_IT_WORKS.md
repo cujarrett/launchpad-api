@@ -153,11 +153,11 @@ Both endpoints need a cluster, so they return 503 when running locally without o
 
 ### `guest.go` - The sandbox
 
-Guest workspaces are created without authentication. Five DNS slots (`demo1`–`demo5`) map to pre-created Cloudflare CNAME records pointing at the tunnel. A slot is assigned at workspace creation time and released when the workspace expires.
+Guest workspaces are created without authentication, and ten can run at once. The name is the address: `guest-quantum-pickle` serves `quantum-pickle.mattjarrett.dev` and `quantum-pickle-api.mattjarrett.dev`. A wildcard DNS record sends both to the tunnel, which hands them to Traefik's sandbox listener. That listener takes routes only from namespaces labelled `platform.local.lab/sandbox`, which `RenderNamespace` sets.
 
 The browser picks a name by combining one word from each of two lists. The API accepts only a pair from its own copy of those lists (`guestWords1`, `guestWords2`), so a visitor never chooses the text. The result looks like `guest-quantum-pickle`. If a name is already taken, the client gets a 409 and retries with a different pair. Name/capacity validation happens against `loadGuestWorkspaces` before any Git write, so a conflict is rejected fast rather than after paying for a commit.
 
-`loadGuestWorkspaces` (the capacity/slot check on creation, `/metrics`, and the cleanup loop's shared source of truth) fetches every guest workspace's `guest.yaml` concurrently and caches the result for 3s (`app.guestListCache`) - the same invalidate-on-create/delete pattern as the workspaces cache, since it's on the critical path for every single creation.
+`loadGuestWorkspaces` (the capacity check on creation, `/metrics`, and the cleanup loop's shared source of truth) fetches every guest workspace's `guest.yaml` concurrently and caches the result for 3s (`app.guestListCache`) - the same invalidate-on-create/delete pattern as the workspaces cache, since it's on the critical path for every single creation.
 
 `handleRecordGuestPhase` (`POST /api/guest/workspaces/{name}/phases`) persists UI stage-transition timestamps into `guest.yaml` - best-effort telemetry for the elapsed-time-per-stage display, not something the caller blocks on. It validates the request synchronously then does the actual GitHub read-modify-write in a background goroutine (`persistGuestPhase`), guarded by a per-workspace mutex (`app.guestMetaLk`) so concurrent phase writes to the same file serialize instead of racing a lost update.
 
@@ -178,9 +178,9 @@ Each guest workspace runs one demo. The guest picks it before the sandbox exists
 
 `POST /api/guest/workspaces/{name}/resources/batch` builds a demo into an existing empty sandbox. It serves pages loaded before the picker moved, and a second build gets a 409.
 
-`buildGuestParams` auto-generates all resource parameters so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`), or `GUEST_WORKFLOW_IMAGE` (default `ghcr.io/cujarrett/demo-workflow:latest`) in the workflow demo, and derives the public host from the assigned slot. The Spa declares `apiProxies` to its Api, and the Api names the Spa in `provides`, so the page calls its API at `/api/` through the mesh.
+`buildGuestParams` auto-generates all resource parameters so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`), or `GUEST_WORKFLOW_IMAGE` (default `ghcr.io/cujarrett/demo-workflow:latest`) in the workflow demo, and derives the public host from the workspace name. The Spa declares `apiProxies` to its Api, and the Api names the Spa in `provides`, so the page calls its API at `/api/` through the mesh.
 
-**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 5`, `fullGuestDemo`, `renderGuestDemo`, `guestWords1`, `guestWords2`, `guestSlots`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `buildGuestParams`, `loadGuestWorkspaces`, `persistGuestPhase`, `staleGuestSweepThreshold`
+**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 10`, `fullGuestDemo`, `renderGuestDemo`, `guestWords1`, `guestWords2`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `buildGuestParams`, `loadGuestWorkspaces`, `persistGuestPhase`, `staleGuestSweepThreshold`
 
 ### `locations.go` - The sandbox map
 

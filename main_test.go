@@ -204,7 +204,7 @@ func TestRenderResource_WorkflowSandbox(t *testing.T) {
 	wf, err := RenderResource(writeRequest{
 		Kind:   "WorkflowSpace",
 		Name:   "neon-volcano-workflow-space",
-		Params: buildGuestParams("guest-neon-volcano", "demo2", "neon-volcano-workflow-space", "WorkflowSpace", "", nil, false, false),
+		Params: buildGuestParams("guest-neon-volcano", "neon-volcano-workflow-space", "WorkflowSpace", "", nil, false, false),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -295,6 +295,25 @@ func TestRenderResource_UnknownKind(t *testing.T) {
 	_, err := RenderResource(writeRequest{Kind: "XFoo", Name: "x"})
 	if err == nil {
 		t.Fatal("expected error for unknown kind")
+	}
+}
+
+func TestRenderNamespace_OnlySandboxesGetTheSandboxLabel(t *testing.T) {
+	for name, want := range map[string]string{"guest-cosmic-taco": "true", "my-workspace": ""} {
+		var ns struct {
+			Metadata struct {
+				Labels map[string]string `yaml:"labels"`
+			} `yaml:"metadata"`
+		}
+		if err := yaml.Unmarshal([]byte(RenderNamespace(name)), &ns); err != nil {
+			t.Fatal(err)
+		}
+		if got := ns.Metadata.Labels["platform.local.lab/sandbox"]; got != want {
+			t.Errorf("%s: sandbox label = %q, want %q", name, got, want)
+		}
+		if ns.Metadata.Labels["istio-injection"] != "enabled" {
+			t.Errorf("%s: istio-injection label is missing", name)
+		}
 	}
 }
 
@@ -401,7 +420,6 @@ func knownGuest(a *app, name string) {
 	now := time.Now().UTC()
 	a.guestListCache = append(a.guestListCache, guestWorkspaceJSON{
 		Name:      name,
-		Slot:      "demo1",
 		CreatedAt: now.Format(time.RFC3339),
 		ExpiresAt: now.Add(guestTTL).Format(time.RFC3339),
 	})
@@ -485,19 +503,19 @@ func TestGuestMetaYAML_StampsTheClickWithADemo(t *testing.T) {
 		CreatedAt  string            `yaml:"createdAt"`
 		PhaseTimes map[string]string `yaml:"phaseTimes"`
 	}
-	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, "demo1", true)), &meta); err != nil {
+	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, true)), &meta); err != nil {
 		t.Fatal(err)
 	}
 	if meta.PhaseTimes["0"] != meta.CreatedAt || meta.CreatedAt != "2026-12-04T23:52:20Z" {
 		t.Fatalf("phase 0 = %q, createdAt = %q, want both 2026-12-04T23:52:20Z", meta.PhaseTimes["0"], meta.CreatedAt)
 	}
-	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, "demo1", false)), &meta); err != nil {
+	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, false)), &meta); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestRenderGuestDemo_FullApiDemoIsOneCommit(t *testing.T) {
-	files, names, err := renderGuestDemo("guest-foo-bar", "demo1", fullGuestDemo("Api"), nil)
+	files, names, err := renderGuestDemo("guest-foo-bar", fullGuestDemo("Api"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,6 +533,14 @@ func TestRenderGuestDemo_FullApiDemoIsOneCommit(t *testing.T) {
 	for kind, want := range map[string]string{
 		"Spa": "apiProxies:\n      - path: /api/\n        app: \"foo-bar-api\"",
 		"Api": "- namespace: \"guest-foo-bar\"\n            app: \"foo-bar-spa\"",
+	} {
+		if !strings.Contains(specs[kind], want) {
+			t.Errorf("%s does not declare %q:\n%s", kind, want, specs[kind])
+		}
+	}
+	for kind, want := range map[string]string{
+		"Spa": `host: "foo-bar.mattjarrett.dev"`,
+		"Api": `host: "foo-bar-api.mattjarrett.dev"`,
 	} {
 		if !strings.Contains(specs[kind], want) {
 			t.Errorf("%s does not declare %q:\n%s", kind, want, specs[kind])

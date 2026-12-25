@@ -103,14 +103,14 @@ func (f *fakeRepo) counts() (calls, commits int) {
 }
 
 // addGuest commits a running sandbox with an Api, as a create would have.
-func (f *fakeRepo) addGuest(name, slot string) {
+func (f *fakeRepo) addGuest(name string) {
 	slug := strings.TrimPrefix(name, guestPrefix)
 	api, _ := RenderResource(writeRequest{
 		Workspace: name, Kind: "Api", Name: slug + "-api",
-		Params: buildGuestParams(name, slot, slug+"-api", "Api", "ghcr.io/cujarrett/demo-api:latest", nil, false, false),
+		Params: buildGuestParams(name, slug+"-api", "Api", "ghcr.io/cujarrett/demo-api:latest", nil, false, false),
 	})
 	f.files[name+"/namespace.yaml"] = RenderNamespace(name)
-	f.files[name+"/guest.yaml"] = guestMetaYAML(time.Now().UTC(), slot, false)
+	f.files[name+"/guest.yaml"] = guestMetaYAML(time.Now().UTC(), false)
 	f.files[name+"/"+slug+"-api.yaml"] = api
 }
 
@@ -141,7 +141,7 @@ func patchGuest(a *app, workspace, resource, body string) *httptest.ResponseReco
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// create: names and the slot cap
+// create: names and the cap
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestGuestCreate_OnlyTakesNamesFromTheWordLists(t *testing.T) {
@@ -167,7 +167,7 @@ func TestGuestCreate_OnlyTakesNamesFromTheWordLists(t *testing.T) {
 	}
 }
 
-func TestGuestCreate_ConcurrentCreatesStayInsideTheCapAndSlots(t *testing.T) {
+func TestGuestCreate_ConcurrentCreatesStayInsideTheCap(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
 	a := newGuestApp(repo)
 
@@ -193,25 +193,14 @@ func TestGuestCreate_ConcurrentCreatesStayInsideTheCapAndSlots(t *testing.T) {
 	if created != guestMaxCount {
 		t.Fatalf("%d sandboxes created, want exactly %d", created, guestMaxCount)
 	}
-	guests, err := a.loadGuestWorkspaces(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	slots := map[string]bool{}
-	for _, ws := range guests {
-		if slots[ws.Slot] {
-			t.Fatalf("slot %s was given to two sandboxes", ws.Slot)
-		}
-		slots[ws.Slot] = true
-	}
 }
 
 func TestLoadGuestWorkspaces_KeepsANewSandboxGitHubHasNotListedYet(t *testing.T) {
 	// An empty repo stands in for a root listing that lags the create commit.
 	a := newGuestApp(&fakeRepo{files: map[string]string{}})
 	now := time.Now().UTC()
-	fresh := guestWorkspaceJSON{Name: "guest-cosmic-taco", Slot: "demo1", CreatedAt: now.Format(time.RFC3339)}
-	old := guestWorkspaceJSON{Name: "guest-golden-llama", Slot: "demo2", CreatedAt: now.Add(-2 * guestListLag).Format(time.RFC3339)}
+	fresh := guestWorkspaceJSON{Name: "guest-cosmic-taco", CreatedAt: now.Format(time.RFC3339)}
+	old := guestWorkspaceJSON{Name: "guest-golden-llama", CreatedAt: now.Add(-2 * guestListLag).Format(time.RFC3339)}
 	a.guestListCache = []guestWorkspaceJSON{old, fresh}
 	a.invalidateWorkspacesCache()
 
@@ -226,7 +215,7 @@ func TestLoadGuestWorkspaces_KeepsANewSandboxGitHubHasNotListedYet(t *testing.T)
 
 func TestLoadGuestWorkspaces_ABurstRefreshesOnce(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
-	repo.addGuest("guest-cosmic-taco", "demo1")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 
 	var wg sync.WaitGroup
@@ -250,7 +239,7 @@ func TestLoadGuestWorkspaces_ABurstRefreshesOnce(t *testing.T) {
 
 func TestGuestRoutes_UnknownNamesCostNoGitHubCall(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
-	repo.addGuest("guest-cosmic-taco", "demo1")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 	// Warm the guest list, as any page load does.
 	if _, err := a.loadGuestWorkspaces(context.Background()); err != nil {
@@ -321,7 +310,7 @@ func TestGuestCleanup_RefusesAMadeUpNameBeforeTemporal(t *testing.T) {
 
 func TestGuestPatch_SameConnectionsIsNotACommit(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
-	repo.addGuest("guest-cosmic-taco", "demo1")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 
 	for range 20 {
@@ -336,7 +325,7 @@ func TestGuestPatch_SameConnectionsIsNotACommit(t *testing.T) {
 
 func TestGuestPatch_StopsAtTheCommitCap(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
-	repo.addGuest("guest-cosmic-taco", "demo1")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 
 	var last int
@@ -354,7 +343,7 @@ func TestGuestPatch_StopsAtTheCommitCap(t *testing.T) {
 
 func TestGuestPatch_BodyCannotSetAnythingButTheTwoSwitches(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
-	repo.addGuest("guest-cosmic-taco", "demo3")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 
 	body := `{"withCache":true,"image":"evil.example/miner","host":"evil.example","namespace":"launchpad","kind":"Wordpress","name":"launchpad","params":{"image":"evil.example/miner"}}`
@@ -366,7 +355,7 @@ func TestGuestPatch_BodyCannotSetAnythingButTheTwoSwitches(t *testing.T) {
 	if res == nil || res.Kind != "Api" || res.Name != "cosmic-taco-api" || !strings.Contains(committed, `namespace: "guest-cosmic-taco"`) {
 		t.Fatalf("patched file is not the same Api in the same sandbox:\n%s", committed)
 	}
-	if res.Spec["image"] != "ghcr.io/cujarrett/demo-api:latest" || res.Spec["host"] != "demo3-api.mattjarrett.dev" || res.Spec["cache"] == nil {
+	if res.Spec["image"] != "ghcr.io/cujarrett/demo-api:latest" || res.Spec["host"] != "cosmic-taco-api.mattjarrett.dev" || res.Spec["cache"] == nil {
 		t.Fatalf("spec = %v, want the server's image and host, with cache on", res.Spec)
 	}
 	if strings.Contains(committed, "evil") || strings.Contains(committed, "launchpad\n") {
@@ -379,7 +368,7 @@ func TestGuestPatch_BodyCannotSetAnythingButTheTwoSwitches(t *testing.T) {
 
 func TestGuestPatch_RefusesNamesThatLeaveTheSandbox(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{"launchpad/launchpad-api.yaml": "x"}}
-	repo.addGuest("guest-cosmic-taco", "demo1")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 
 	cases := []struct {
@@ -409,7 +398,7 @@ func TestGuestPatch_RefusesNamesThatLeaveTheSandbox(t *testing.T) {
 
 func TestGuestPatch_UpdatesTheCachedList(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
-	repo.addGuest("guest-cosmic-taco", "demo1")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{
 		resources: []resourceJSON{{Name: "cosmic-taco-api", Kind: "Api", Spec: map[string]any{}}},
@@ -429,7 +418,7 @@ func TestGuestPatch_UpdatesTheCachedList(t *testing.T) {
 
 func TestDeleteGuestWorkspaceFiles_IsOneCommitAndSafeToRepeat(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{"launchpad/namespace.yaml": "x"}}
-	repo.addGuest("guest-cosmic-taco", "demo1")
+	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{at: time.Now()}
 
@@ -452,7 +441,7 @@ func TestDeleteGuestWorkspaceFiles_IsOneCommitAndSafeToRepeat(t *testing.T) {
 
 func TestLoadGuestWorkspaces_BuildSeconds(t *testing.T) {
 	clicked := time.Now().UTC().Truncate(time.Second)
-	meta := "createdAt: \"" + clicked.Format(time.RFC3339) + "\"\nslot: demo1\nphaseTimes:\n  \"0\": \"" + clicked.Format(time.RFC3339) + "\"\n"
+	meta := "createdAt: \"" + clicked.Format(time.RFC3339) + "\"\nphaseTimes:\n  \"0\": \"" + clicked.Format(time.RFC3339) + "\"\n"
 	done := "doneAt: \"" + clicked.Add(32*time.Second).Format(time.RFC3339) + "\"\n"
 	for name, tc := range map[string]struct {
 		yaml string
@@ -462,7 +451,7 @@ func TestLoadGuestWorkspaces_BuildSeconds(t *testing.T) {
 		"finished":       {meta + done, 32},
 	} {
 		repo := &fakeRepo{files: map[string]string{}}
-		repo.addGuest("guest-cosmic-taco", "demo1")
+		repo.addGuest("guest-cosmic-taco")
 		repo.files["guest-cosmic-taco/guest.yaml"] = tc.yaml
 		guests, err := newGuestApp(repo).loadGuestWorkspaces(context.Background())
 		if err != nil || len(guests) != 1 {

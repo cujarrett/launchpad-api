@@ -44,7 +44,7 @@ type app struct {
 	guestPatchWrites map[string]int
 
 	// guestCreateMu serializes guest creation so two requests can't both pass
-	// the slot-cap check. Safe because launchpad-api runs one replica.
+	// the cap check. Safe because launchpad-api runs one replica.
 	guestCreateMu sync.Mutex
 
 	// guestListLoadMu lets one request refresh the guest list while the rest wait for it.

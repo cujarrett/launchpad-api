@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"text/template"
 )
 
@@ -55,20 +56,26 @@ func RenderResource(r writeRequest) (string, error) {
 // The sync-wave puts the Namespace in the last prune wave, because a namespace
 // that starts terminating while managed resources still hold finalizers
 // deadlocks and never finishes.
+//
+// The sandbox label lets Traefik's sandbox listener take this namespace's routes.
 func RenderNamespace(name string) string {
+	sandboxLabel := ""
+	if strings.HasPrefix(name, guestPrefix) {
+		sandboxLabel = "\n    platform.local.lab/sandbox: \"true\""
+	}
 	return fmt.Sprintf(`apiVersion: v1
 kind: Namespace
 metadata:
   name: %[1]s
   labels:
-    platform.local.lab/workloads: "true"
+    platform.local.lab/workloads: "true"%[2]s
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/warn: restricted
     pod-security.kubernetes.io/audit: restricted
     istio-injection: enabled
   annotations:
     argocd.argoproj.io/sync-wave: "-1"
-`, name)
+`, name, sandboxLabel)
 }
 
 // ────────────────────────────────────────────────
