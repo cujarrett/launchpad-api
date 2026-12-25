@@ -121,6 +121,9 @@ func (c *githubClient) fileContent(ctx context.Context, path string) ([]byte, er
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("github API %s: %w", url, errNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("github API %s: status %d", url, resp.StatusCode)
 	}

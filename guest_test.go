@@ -213,6 +213,52 @@ func TestLoadGuestWorkspaces_KeepsANewSandboxGitHubHasNotListedYet(t *testing.T)
 	}
 }
 
+// hangUp cancels the visitor's request as the first guest.yaml read starts.
+type hangUp struct {
+	*fakeRepo
+	cancel context.CancelFunc
+}
+
+func (h hangUp) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/guest.yaml") {
+		h.cancel()
+		return nil, context.Canceled
+	}
+	return h.fakeRepo.RoundTrip(r)
+}
+
+func TestCreateGuestWorkspace_AHangUpDoesNotLiftTheCap(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	for _, word := range guestWords2[:guestMaxCount] {
+		repo.addGuest(guestPrefix + guestWords1[0] + "-" + word)
+	}
+	a := newGuestApp(repo)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.gh.client.Transport = hangUp{repo, cancel}
+	if guests, err := a.loadGuestWorkspaces(ctx); err == nil {
+		t.Fatalf("a cancelled load returned %d sandboxes and no error", len(guests))
+	}
+
+	a.gh.client.Transport = repo
+	rec := createGuest(a, `{"name":"`+guestWords1[1]+"-"+guestWords2[0]+`","kind":"Api"}`)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("create with all sandboxes in use = %d, want 429", rec.Code)
+	}
+}
+
+func TestLoadGuestWorkspaces_SkipsASandboxBeingDeleted(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	repo.addGuest("guest-golden-llama")
+	delete(repo.files, "guest-golden-llama/guest.yaml")
+
+	guests, err := newGuestApp(repo).loadGuestWorkspaces(context.Background())
+	if err != nil || len(guests) != 1 {
+		t.Fatalf("guests = %+v, err = %v, want only the live sandbox", guests, err)
+	}
+}
+
 func TestLoadGuestWorkspaces_ABurstRefreshesOnce(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
 	repo.addGuest("guest-cosmic-taco")

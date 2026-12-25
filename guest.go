@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -835,6 +836,7 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 	// Fetching each workspace's guest.yaml is an independent GitHub API call -
 	// fan them out concurrently instead of one at a time.
 	entriesOut := make([]*guestWorkspaceJSON, len(dirs))
+	readErrs := make([]error, len(dirs))
 	var wg sync.WaitGroup
 	for i, e := range dirs {
 		wg.Add(1)
@@ -844,6 +846,10 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 			metaContent, err := a.gh.fileContent(ctx, name+"/guest.yaml")
 			if err != nil {
 				slog.Warn("load guest meta", "workspace", name, "err", err)
+				// A sandbox being deleted has no guest.yaml, so it leaves the list.
+				if !errors.Is(err, errNotFound) {
+					readErrs[idx] = err
+				}
 				return
 			}
 
@@ -873,6 +879,12 @@ func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, er
 		}(i, e.Name)
 	}
 	wg.Wait()
+
+	// The cap and the name check trust this list, so a partial one is never returned or cached.
+	// A visitor who hangs up mid-load cancels the reads and lands here.
+	if err := errors.Join(readErrs...); err != nil {
+		return nil, err
+	}
 
 	var result []guestWorkspaceJSON
 	listed := map[string]bool{}
