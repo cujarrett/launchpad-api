@@ -30,7 +30,7 @@ var editableParams = map[string][]string{
 	"Sql":            {"size", "storageSize", "consumerServiceAccounts"},
 	"NoSql":          {"dataRetention"},
 	"ObjectStorage":  {"dataRetention"},
-	"Wordpress":      {"size", "replicas", "host", "storageSize", "dbStorageSize", "consumes"},
+	"Wordpress":      {"size", "host", "storageSize", "dbStorageSize", "consumes"},
 	"Topic":          {"subjects", "retention", "maxAge"},
 	"Subscription":   {"filterSubject", "deliverPolicy", "ackPolicy"},
 	"WorkflowSpace":  {"description", "retention"},

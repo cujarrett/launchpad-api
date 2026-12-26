@@ -28,7 +28,7 @@ func newStoreBaseline(prometheusURL string) *storeBaseline {
 
 // handleGuestBaseline returns milliseconds keyed by demo-api's store name, such as {"Cache": 3}.
 func (a *app) handleGuestBaseline(w http.ResponseWriter, r *http.Request) {
-	// Sandbox pages on demo{n}.mattjarrett.dev read this from their own origin.
+	// Sandbox pages such as cosmic-taco.mattjarrett.dev read this from their own origin.
 	// The numbers are public and send no credentials, so any origin may read them.
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	ms := a.storeBaseline.get()

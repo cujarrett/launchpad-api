@@ -248,8 +248,8 @@ Five recipes: `ci` chains `lint → test → build`. `lint` runs `go mod tidy -d
 
 Guest sandboxes run sample images that live in their own repos.
 
-- [demo-api](https://github.com/cujarrett/demo-api): the Api at `demo{n}-api.mattjarrett.dev`. It probes every attached binding with a real round-trip.
-- [demo-spa](https://github.com/cujarrett/demo-spa): the Spa at `demo{n}.mattjarrett.dev`. It shows what the demo-api reported.
+- [demo-api](https://github.com/cujarrett/demo-api): the Api at `{sandbox}-api.mattjarrett.dev`, such as `cosmic-taco-api.mattjarrett.dev`. It probes every attached binding with a real round-trip.
+- [demo-spa](https://github.com/cujarrett/demo-spa): the Spa at `{sandbox}.mattjarrett.dev`. It shows what the demo-api reported.
 
 ---
 
