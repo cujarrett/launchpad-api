@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -51,7 +53,7 @@ func SandboxCleanupWorkflow(ctx workflow.Context, in cleanupInput) error {
 		// GitHub outages end. Keep retrying until the sandbox is gone.
 		RetryPolicy: &temporal.RetryPolicy{InitialInterval: 5 * time.Second, MaximumInterval: time.Minute},
 	})
-	return workflow.ExecuteActivity(ctx, "DeleteGuestWorkspace", in.Workspace).Get(ctx, nil)
+	return workflow.ExecuteActivity(ctx, "DeleteGuestWorkspace", in.Workspace, in.ExpiresAt).Get(ctx, nil)
 }
 
 // GuestSweepWorkflow is the safety net the schedule runs.
@@ -68,8 +70,31 @@ type cleanupActivities struct {
 	temporal client.Client
 }
 
-func (c *cleanupActivities) DeleteGuestWorkspace(ctx context.Context, workspace string) error {
-	return c.app.deleteGuestWorkspaceFiles(ctx, workspace)
+func (c *cleanupActivities) DeleteGuestWorkspace(ctx context.Context, workspace string, expiresAt time.Time) error {
+	if err := c.app.deleteGuestWorkspaceFiles(ctx, workspace); err != nil {
+		return err
+	}
+	c.app.recordGuestCleanup(time.Since(expiresAt))
+	return nil
+}
+
+// recordGuestCleanup adds one finished cleanup to the metrics page.
+// It runs in the activity because Temporal can replay workflow code, which would count twice.
+func (a *app) recordGuestCleanup(took time.Duration) {
+	a.cleanupMu.Lock()
+	defer a.cleanupMu.Unlock()
+	a.cleanupSeconds += took.Seconds()
+	a.cleanupCount++
+}
+
+// writeGuestCleanup writes the total time and number of cleanups since launchpad-api started.
+func (a *app) writeGuestCleanup(w io.Writer) {
+	a.cleanupMu.Lock()
+	defer a.cleanupMu.Unlock()
+	_, _ = fmt.Fprintf(w, "# HELP launchpad_guest_cleanup_seconds Seconds from a sandbox's expiry to its files being deleted.\n"+
+		"# TYPE launchpad_guest_cleanup_seconds summary\n"+
+		"launchpad_guest_cleanup_seconds_sum %g\n"+
+		"launchpad_guest_cleanup_seconds_count %d\n", a.cleanupSeconds, a.cleanupCount)
 }
 
 // SweepGuests gives every guest workspace a cleanup workflow, and removes leftovers.

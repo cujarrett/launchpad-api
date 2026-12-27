@@ -1026,6 +1026,7 @@ func (a *app) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		"# TYPE launchpad_github_auth_failures_total counter\n"+
 		"launchpad_github_auth_failures_total %d\n", a.gh.authFailures.Load())
 	a.writeGuestReady(w)
+	a.writeGuestCleanup(w)
 
 	workspaces, err := a.loadGuestWorkspaces(ctx)
 	if err != nil {

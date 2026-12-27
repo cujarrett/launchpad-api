@@ -57,6 +57,11 @@ type app struct {
 	readyMu    sync.Mutex
 	readyTimes map[string]guestReady
 
+	// Seconds from each sandbox's expiry to its files being deleted, as a running total and a count.
+	cleanupMu      sync.Mutex
+	cleanupSeconds float64
+	cleanupCount   int
+
 	// Last good guest gauges, served while GitHub is unreachable.
 	metricsMu   sync.Mutex
 	metricsLast []byte
