@@ -434,47 +434,30 @@ func TestGuestPatch_ScalesUpToThreeCopies(t *testing.T) {
 	}
 }
 
-func TestGuestPatch_AddsADatabaseOnceInOneCommit(t *testing.T) {
+func TestGuestPatch_ConnectsAndDisconnectsStores(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
 	repo.addGuest("guest-cosmic-taco")
+	refs := map[string]string{"sql": "sqlRef", "nosql": "nosqlRef", "store": "objectStorageRefs"}
+	for store := range refs {
+		repo.files["guest-cosmic-taco/cosmic-taco-"+store+".yaml"] = "x"
+	}
 	a := newGuestApp(repo)
 	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{resources: []resourceJSON{{Name: "cosmic-taco-api", Kind: "Api"}}, at: time.Now()}
 
-	for i, on := range []bool{true, false, true} {
-		if rec := patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", fmt.Sprintf(`{"withSql":%t}`, on)); rec.Code != http.StatusNoContent {
-			t.Fatalf("withSql %t: status = %d, want 204", on, rec.Code)
-		}
-		if _, commits := repo.counts(); commits != i+1 {
-			t.Fatalf("%d commits after %d changes", commits, i+1)
-		}
-		// Off keeps the database, so its rows are there when it goes back on.
-		sql := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-sql.yaml"]))
-		if sql == nil || sql.Kind != "Sql" || len(repo.files) != 4 {
-			t.Fatalf("withSql %t: %d files, Sql = %+v", on, len(repo.files), sql)
-		}
-		res := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-api.yaml"]))
-		if got := res.Spec["sqlRef"] != nil; got != on {
-			t.Fatalf("withSql %t: sqlRef present = %t", on, got)
-		}
-		if got := len(a.resourceCache["guest-cosmic-taco"].resources); got != 2 {
-			t.Fatalf("%d resources listed, want the Api and its database", got)
+	for _, on := range []bool{true, false, true} {
+		patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", fmt.Sprintf(`{"withSql":%t,"withNoSql":%t,"withStorage":%t}`, on, !on, on))
+		committed := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-api.yaml"]))
+		for source, spec := range map[string]map[string]any{"file": committed.Spec, "list": a.resourceCache["guest-cosmic-taco"].resources[0].Spec} {
+			for store, ref := range refs {
+				if got, want := spec[ref] != nil, on == (store != "nosql"); got != want {
+					t.Fatalf("on %t: %s in the %s = %t, want %t", on, ref, source, got, want)
+				}
+			}
 		}
 	}
-}
-
-func TestGuestPatch_ConnectsAndDisconnectsTheCloudStores(t *testing.T) {
-	repo := &fakeRepo{files: map[string]string{}}
-	repo.addGuest("guest-cosmic-taco")
-	repo.files["guest-cosmic-taco/cosmic-taco-nosql.yaml"] = "x"
-	repo.files["guest-cosmic-taco/cosmic-taco-store.yaml"] = "x"
-	a := newGuestApp(repo)
-
-	for _, on := range []bool{true, false, true} {
-		patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", fmt.Sprintf(`{"withNoSql":%t,"withStorage":%t}`, on, !on))
-		res := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-api.yaml"]))
-		if noSql, storage := res.Spec["nosqlRef"] != nil, res.Spec["objectStorageRefs"] != nil; noSql != on || storage == on {
-			t.Fatalf("withNoSql %t, withStorage %t: refs present = %t, %t", on, !on, noSql, storage)
-		}
+	// Off only disconnects a store, so its data is there when it goes back on.
+	if len(repo.files) != 6 {
+		t.Fatalf("%d files, want every store file kept", len(repo.files))
 	}
 }
 

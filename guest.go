@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -340,10 +339,9 @@ type guestDemo struct {
 }
 
 // fullGuestDemo is what a picker card builds.
-// The app starts without a SQL database. Adding one is the first change its page suggests.
 func fullGuestDemo(kind string) guestDemo {
 	if kind == "Api" {
-		return guestDemo{Kind: kind, WithCache: true, WithNoSql: true, WithStorage: true, WithSpa: true}
+		return guestDemo{Kind: kind, WithCache: true, WithSql: true, WithNoSql: true, WithStorage: true, WithSpa: true}
 	}
 	return guestDemo{Kind: kind}
 }
@@ -570,35 +568,15 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	demo := guestDemo{Kind: "Api", WithCache: req.WithCache, WithSql: req.WithSql, WithNoSql: req.WithNoSql, WithStorage: req.WithStorage}
-	render := func(kind, name, image string, extra map[string]any) (string, error) {
-		params := buildGuestParams(workspaceName, name, kind, image, fileNames, demo)
-		maps.Copy(params, extra)
-		return RenderResource(writeRequest{Workspace: workspaceName, Kind: kind, Name: name, Params: params})
-	}
-
-	// The first time SQL goes on, its database is created in the same commit.
-	// Switching it off later only disconnects it, so its rows are still there on the way back.
-	var files []batchFile
-	sqlName := strings.TrimPrefix(workspaceName, guestPrefix) + "-sql"
-	if req.WithSql && !slices.Contains(fileNames, sqlName+".yaml") {
-		fileNames = append(fileNames, sqlName+".yaml")
-		sql, err := render("Sql", sqlName, "", nil)
-		if err != nil {
-			slog.Error("patch guest resource: render", "err", err)
-			http.Error(w, "render error", http.StatusInternalServerError)
-			return
-		}
-		files = append(files, batchFile{Path: fmt.Sprintf("%s/%s.yaml", workspaceName, sqlName), Content: sql})
-	}
-
 	guestImage := envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest")
-	rendered, err := render("Api", resourceName, guestImage, map[string]any{"replicas": replicas})
+	params := buildGuestParams(workspaceName, resourceName, "Api", guestImage, fileNames, demo)
+	params["replicas"] = replicas
+	rendered, err := RenderResource(writeRequest{Workspace: workspaceName, Kind: "Api", Name: resourceName, Params: params})
 	if err != nil {
 		slog.Error("patch guest resource: render", "err", err)
 		http.Error(w, "render error", http.StatusInternalServerError)
 		return
 	}
-	files = append(files, batchFile{Path: resourcePath, Content: rendered})
 
 	// Saving the settings the Api already has changes nothing, so it costs no commit.
 	if rendered == string(current) {
@@ -611,25 +589,19 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	commitMsg := fmt.Sprintf("feat: change guest API %s/%s", workspaceName, resourceName)
-	if err := a.gh.upsertFilesAtomic(ctx, files, commitMsg); err != nil {
+	if err := a.gh.upsertFile(ctx, resourcePath, commitMsg, rendered); err != nil {
 		slog.Error("patch guest resource: upsert", "workspace", workspaceName, "name", resourceName, "err", err)
 		http.Error(w, "failed to update resource", http.StatusInternalServerError)
 		return
 	}
 
-	// GitHub can serve the old files for a moment, so the cached list takes the new ones now.
+	// GitHub can serve the old file for a moment, so the cached list takes the new one now.
 	a.resourceCacheMu.Lock()
 	if entry, ok := a.resourceCache[workspaceName]; ok {
 		resources := slices.Clone(entry.resources)
-		for _, f := range files {
-			res := parseXR([]byte(f.Content))
-			if res == nil {
-				continue
-			}
-			if i := slices.IndexFunc(resources, func(r resourceJSON) bool { return r.Name == res.Name }); i >= 0 {
-				resources[i] = *res
-			} else {
-				resources = append(resources, *res)
+		for i, res := range resources {
+			if res.Name == resourceName {
+				resources[i] = *parseXR([]byte(rendered))
 			}
 		}
 		a.resourceCache[workspaceName] = resourceCacheEntry{resources: resources, at: entry.at}
