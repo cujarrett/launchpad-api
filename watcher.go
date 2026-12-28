@@ -405,7 +405,9 @@ func watchPods(ctx context.Context, client dynamic.Interface, b *broadcaster) {
 
 func extractPodStatus(obj *unstructured.Unstructured) *ResourceStatus {
 	ns := obj.GetNamespace()
-	if !strings.HasPrefix(ns, "guest-") {
+	// Every Api's pods carry this label, including the workflow demo's workers.
+	// A guest watches them roll out and go offline. No other pod is shown.
+	if !strings.HasPrefix(ns, "guest-") || obj.GetLabels()["app"] != "api" {
 		return nil
 	}
 
@@ -429,13 +431,6 @@ func extractPodStatus(obj *unstructured.Unstructured) *ResourceStatus {
 			}
 		}
 		initContainers = append(initContainers, ics)
-	}
-
-	// Api pods with bindings feed the rollout steps.
-	// WorkflowSpace workers feed the demo's worker cards, so a guest sees one go offline.
-	isWorker := obj.GetLabels()["platform.local.lab/uses-workflow"] == "true"
-	if len(initContainers) == 0 && !isWorker {
-		return nil
 	}
 
 	conditions, _, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")

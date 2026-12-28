@@ -107,7 +107,7 @@ func (f *fakeRepo) addGuest(name string) {
 	slug := strings.TrimPrefix(name, guestPrefix)
 	api, _ := RenderResource(writeRequest{
 		Workspace: name, Kind: "Api", Name: slug + "-api",
-		Params: buildGuestParams(name, slug+"-api", "Api", "ghcr.io/cujarrett/demo-api:latest", nil, false, false),
+		Params: buildGuestParams(name, slug+"-api", "Api", "ghcr.io/cujarrett/demo-api:latest", nil, guestDemo{}),
 	})
 	f.files[name+"/namespace.yaml"] = RenderNamespace(name)
 	f.files[name+"/guest.yaml"] = guestMetaYAML(time.Now().UTC(), false)
@@ -387,7 +387,7 @@ func TestGuestPatch_StopsAtTheCommitCap(t *testing.T) {
 	}
 }
 
-func TestGuestPatch_BodyCannotSetAnythingButTheTwoSwitches(t *testing.T) {
+func TestGuestPatch_BodyCannotSetAnythingButItsSettings(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
 	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
@@ -409,6 +409,72 @@ func TestGuestPatch_BodyCannotSetAnythingButTheTwoSwitches(t *testing.T) {
 	}
 	if len(repo.files) != 3 {
 		t.Fatalf("%d files, want the sandbox's own three", len(repo.files))
+	}
+}
+
+func TestGuestPatch_ScalesUpToThreeCopies(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	a := newGuestApp(repo)
+
+	for _, n := range []int{-1, 4, 1000} {
+		if rec := patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", fmt.Sprintf(`{"replicas":%d}`, n)); rec.Code != http.StatusUnprocessableEntity {
+			t.Errorf("replicas %d: status = %d, want 422", n, rec.Code)
+		}
+	}
+	if _, commits := repo.counts(); commits != 0 {
+		t.Fatalf("%d commits from refused copy counts", commits)
+	}
+	if rec := patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", `{"replicas":3}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", rec.Code)
+	}
+	res := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-api.yaml"]))
+	if res == nil || res.Spec["replicas"] != 3 {
+		t.Fatalf("committed Api = %+v, want 3 replicas", res)
+	}
+}
+
+func TestGuestPatch_AddsADatabaseOnceInOneCommit(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	a := newGuestApp(repo)
+	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{resources: []resourceJSON{{Name: "cosmic-taco-api", Kind: "Api"}}, at: time.Now()}
+
+	for i, on := range []bool{true, false, true} {
+		if rec := patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", fmt.Sprintf(`{"withSql":%t}`, on)); rec.Code != http.StatusNoContent {
+			t.Fatalf("withSql %t: status = %d, want 204", on, rec.Code)
+		}
+		if _, commits := repo.counts(); commits != i+1 {
+			t.Fatalf("%d commits after %d changes", commits, i+1)
+		}
+		// Off keeps the database, so its rows are there when it goes back on.
+		sql := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-sql.yaml"]))
+		if sql == nil || sql.Kind != "Sql" || len(repo.files) != 4 {
+			t.Fatalf("withSql %t: %d files, Sql = %+v", on, len(repo.files), sql)
+		}
+		res := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-api.yaml"]))
+		if got := res.Spec["sqlRef"] != nil; got != on {
+			t.Fatalf("withSql %t: sqlRef present = %t", on, got)
+		}
+		if got := len(a.resourceCache["guest-cosmic-taco"].resources); got != 2 {
+			t.Fatalf("%d resources listed, want the Api and its database", got)
+		}
+	}
+}
+
+func TestGuestPatch_ConnectsAndDisconnectsTheCloudStores(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	repo.files["guest-cosmic-taco/cosmic-taco-nosql.yaml"] = "x"
+	repo.files["guest-cosmic-taco/cosmic-taco-store.yaml"] = "x"
+	a := newGuestApp(repo)
+
+	for _, on := range []bool{true, false, true} {
+		patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", fmt.Sprintf(`{"withNoSql":%t,"withStorage":%t}`, on, !on))
+		res := parseXR([]byte(repo.files["guest-cosmic-taco/cosmic-taco-api.yaml"]))
+		if noSql, storage := res.Spec["nosqlRef"] != nil, res.Spec["objectStorageRefs"] != nil; noSql != on || storage == on {
+			t.Fatalf("withNoSql %t, withStorage %t: refs present = %t, %t", on, !on, noSql, storage)
+		}
 	}
 }
 

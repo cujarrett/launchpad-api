@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestStatusStreamKeepsErrorsFromVisitors(t *testing.T) {
@@ -31,5 +33,27 @@ func TestStatusStreamKeepsErrorsFromVisitors(t *testing.T) {
 	}
 	if !strings.Contains(stream("Contributor"), "foo-error") {
 		t.Error("a Contributor should receive the error text")
+	}
+}
+
+func TestExtractPodStatus_ReportsEveryGuestApiPod(t *testing.T) {
+	pod := func(ns, app string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"metadata": map[string]any{"name": "x", "namespace": ns, "labels": map[string]any{"app": app}},
+			"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
+		}}
+	}
+	// An Api with every store off has nothing to wait for, and its page still counts the copy.
+	if s := extractPodStatus(pod("guest-cosmic-taco", "api")); s == nil || !s.Ready {
+		t.Errorf("Api pod with no stores = %+v, want it ready", s)
+	}
+	for _, p := range []*unstructured.Unstructured{
+		pod("guest-cosmic-taco", "cosmic-taco-api-cache-redis"),
+		pod("guest-cosmic-taco", "spa"),
+		pod("my-vinyl", "api"),
+	} {
+		if s := extractPodStatus(p); s != nil {
+			t.Errorf("%v pod in %s was reported", p.GetLabels(), p.GetNamespace())
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -27,8 +28,9 @@ const (
 	guestMaxCount = 10
 	// A normal run records phases 0-4 and done, plus a reset per retry.
 	guestMaxPhaseWrites = 20
-	// The connections editor has two switches, so four states. Six covers trying each.
-	guestMaxPatchWrites = 6
+	// Three copy counts and four store switches. Ten covers trying each and putting most back.
+	guestMaxPatchWrites = 10
+	guestMaxReplicas    = 3
 )
 
 // A sandbox name is one word from each list, the same lists the Launchpad UI picks from.
@@ -337,10 +339,11 @@ type guestDemo struct {
 	WithApi     bool   `json:"withApi"`
 }
 
-// fullGuestDemo is the whole demo a picker card promises.
+// fullGuestDemo is what a picker card builds.
+// The app starts without a SQL database. Adding one is the first change its page suggests.
 func fullGuestDemo(kind string) guestDemo {
 	if kind == "Api" {
-		return guestDemo{Kind: kind, WithCache: true, WithSql: true, WithNoSql: true, WithStorage: true, WithSpa: true}
+		return guestDemo{Kind: kind, WithCache: true, WithNoSql: true, WithStorage: true, WithSpa: true}
 	}
 	return guestDemo{Kind: kind}
 }
@@ -374,7 +377,7 @@ func renderGuestDemo(workspaceName string, req guestDemo, entries []ghEntry) ([]
 		// The demo-workflow image runs as the Api, so the pair is the whole demo.
 		// It takes no add-ons, whatever the request asked for.
 		plan = []string{"WorkflowSpace", "Api"}
-		req.WithCache, req.WithSql = false, false
+		req = guestDemo{Kind: req.Kind}
 	}
 
 	// Every name is picked up front, with the full sibling file list (existing plus
@@ -408,7 +411,7 @@ func renderGuestDemo(workspaceName string, req guestDemo, entries []ghEntry) ([]
 			guestImage = envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest")
 		}
 		resourceName := names[kind]
-		params := buildGuestParams(workspaceName, resourceName, kind, guestImage, allFileNames, req.WithCache, req.WithSql)
+		params := buildGuestParams(workspaceName, resourceName, kind, guestImage, allFileNames, req)
 		if req.Kind == "WorkflowSpace" && kind == "Api" {
 			// Two workers, so one can take over when the other is unplugged.
 			params["replicas"] = 2
@@ -437,11 +440,10 @@ func renderGuestDemo(workspaceName string, req guestDemo, entries []ghEntry) ([]
 // buildGuestParams generates all YAML template params for a guest resource.
 // All values are controlled by the server - guests supply only kind.
 // existingFiles is the list of filenames already present in the workspace.
-// withSql wires sqlRef (opt-in); nosqlRef and objectStorageRef are always
-// auto-wired when sibling files exist. topicRef is not wired.
+// demo says which stores the Api connects to. Each one also needs its file in the workspace.
 // The public host is the sandbox name, such as cosmic-taco.mattjarrett.dev.
 // Kyverno in the homelab repo holds a sandbox to these two hosts.
-func buildGuestParams(workspace, name, kind, image string, existingFiles []string, withCache, withSql bool) map[string]any {
+func buildGuestParams(workspace, name, kind, image string, existingFiles []string, demo guestDemo) map[string]any {
 	p := map[string]any{
 		"namespace": workspace,
 	}
@@ -450,7 +452,7 @@ func buildGuestParams(workspace, name, kind, image string, existingFiles []strin
 	case "Api":
 		p["image"] = image
 		p["port"] = 8080
-		if withCache {
+		if demo.WithCache {
 			p["cache"] = true
 		}
 		p["host"] = hostName + "-api.mattjarrett.dev"
@@ -459,13 +461,13 @@ func buildGuestParams(workspace, name, kind, image string, existingFiles []strin
 			base := strings.TrimSuffix(f, ".yaml")
 			// Support "{slug}-{kind}" names (e.g. "phantom-burrito-sql") and legacy short
 			// names ("sql").
-			if base == "sql" || strings.HasSuffix(base, "-sql") {
+			if demo.WithSql && (base == "sql" || strings.HasSuffix(base, "-sql")) {
 				p["sqlRef"] = base
 			}
-			if base == "nosql" || strings.HasSuffix(base, "-nosql") {
+			if demo.WithNoSql && (base == "nosql" || strings.HasSuffix(base, "-nosql")) {
 				p["nosqlRef"] = base
 			}
-			if base == "store" || strings.HasSuffix(base, "-store") {
+			if demo.WithStorage && (base == "store" || strings.HasSuffix(base, "-store")) {
 				p["objectStorageRefs"] = base
 			}
 			if base == "spa" || strings.HasSuffix(base, "-spa") {
@@ -502,8 +504,10 @@ func buildGuestParams(workspace, name, kind, image string, existingFiles []strin
 	return p
 }
 
-// handlePatchGuestResource re-renders a guest Api with updated connection params.
-// Body: { withSql: bool, withCache: bool }. Returns 204 on success.
+// handlePatchGuestResource re-renders a guest Api with a new number of copies and new connections.
+// Body: { replicas: 1-3, withCache, withSql, withNoSql, withStorage: bool }.
+// Every call sends all five.
+// A missing replicas means one copy. Returns 204 on success.
 func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 	workspaceName := r.PathValue("name")
 	resourceName := r.PathValue("resource")
@@ -515,11 +519,19 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, 1*1024)
 	var req struct {
-		WithSql   bool `json:"withSql"`
-		WithCache bool `json:"withCache"`
+		Replicas    int  `json:"replicas"`
+		WithCache   bool `json:"withCache"`
+		WithSql     bool `json:"withSql"`
+		WithNoSql   bool `json:"withNoSql"`
+		WithStorage bool `json:"withStorage"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	replicas := cmp.Or(req.Replicas, 1)
+	if replicas < 1 || replicas > guestMaxReplicas {
+		http.Error(w, fmt.Sprintf("a sandbox API runs 1 to %d copies", guestMaxReplicas), http.StatusUnprocessableEntity)
 		return
 	}
 
@@ -552,59 +564,79 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 		}
 		// Re-rendering would swap the demo-workflow image for demo-api.
 		if strings.HasSuffix(e.Name, "-workflow-space.yaml") {
-			http.Error(w, "the WorkflowSpace demo's API takes no add-ons", http.StatusConflict)
+			http.Error(w, "the workflow demo's API can't be changed", http.StatusConflict)
 			return
 		}
 	}
 
-	guestImage := envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest")
-	wr := writeRequest{
-		Workspace: workspaceName,
-		Kind:      "Api",
-		Name:      resourceName,
-		Params:    buildGuestParams(workspaceName, resourceName, "Api", guestImage, fileNames, req.WithCache, req.WithSql),
+	demo := guestDemo{Kind: "Api", WithCache: req.WithCache, WithSql: req.WithSql, WithNoSql: req.WithNoSql, WithStorage: req.WithStorage}
+	render := func(kind, name, image string, extra map[string]any) (string, error) {
+		params := buildGuestParams(workspaceName, name, kind, image, fileNames, demo)
+		maps.Copy(params, extra)
+		return RenderResource(writeRequest{Workspace: workspaceName, Kind: kind, Name: name, Params: params})
 	}
 
-	rendered, err := RenderResource(wr)
+	// The first time SQL goes on, its database is created in the same commit.
+	// Switching it off later only disconnects it, so its rows are still there on the way back.
+	var files []batchFile
+	sqlName := strings.TrimPrefix(workspaceName, guestPrefix) + "-sql"
+	if req.WithSql && !slices.Contains(fileNames, sqlName+".yaml") {
+		fileNames = append(fileNames, sqlName+".yaml")
+		sql, err := render("Sql", sqlName, "", nil)
+		if err != nil {
+			slog.Error("patch guest resource: render", "err", err)
+			http.Error(w, "render error", http.StatusInternalServerError)
+			return
+		}
+		files = append(files, batchFile{Path: fmt.Sprintf("%s/%s.yaml", workspaceName, sqlName), Content: sql})
+	}
+
+	guestImage := envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest")
+	rendered, err := render("Api", resourceName, guestImage, map[string]any{"replicas": replicas})
 	if err != nil {
 		slog.Error("patch guest resource: render", "err", err)
 		http.Error(w, "render error", http.StatusInternalServerError)
 		return
 	}
+	files = append(files, batchFile{Path: resourcePath, Content: rendered})
 
-	// Saving the connections the Api already has changes nothing, so it costs no commit.
+	// Saving the settings the Api already has changes nothing, so it costs no commit.
 	if rendered == string(current) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if !a.takeGuestPatchWrite(workspaceName) {
-		http.Error(w, "this sandbox has used all its connection changes", http.StatusTooManyRequests)
+		http.Error(w, "this sandbox has used all its changes", http.StatusTooManyRequests)
 		return
 	}
 
-	commitMsg := fmt.Sprintf("feat: update guest resource refs %s/%s", workspaceName, resourceName)
-	if err := a.gh.upsertFile(ctx, resourcePath, commitMsg, rendered); err != nil {
+	commitMsg := fmt.Sprintf("feat: change guest API %s/%s", workspaceName, resourceName)
+	if err := a.gh.upsertFilesAtomic(ctx, files, commitMsg); err != nil {
 		slog.Error("patch guest resource: upsert", "workspace", workspaceName, "name", resourceName, "err", err)
 		http.Error(w, "failed to update resource", http.StatusInternalServerError)
 		return
 	}
 
-	// GitHub can serve the old file for a moment, so the cached list takes the new spec now.
-	if res := parseXR([]byte(rendered)); res != nil {
-		a.resourceCacheMu.Lock()
-		if entry, ok := a.resourceCache[workspaceName]; ok {
-			resources := slices.Clone(entry.resources)
-			for i := range resources {
-				if resources[i].Name == resourceName {
-					resources[i] = *res
-				}
+	// GitHub can serve the old files for a moment, so the cached list takes the new ones now.
+	a.resourceCacheMu.Lock()
+	if entry, ok := a.resourceCache[workspaceName]; ok {
+		resources := slices.Clone(entry.resources)
+		for _, f := range files {
+			res := parseXR([]byte(f.Content))
+			if res == nil {
+				continue
 			}
-			a.resourceCache[workspaceName] = resourceCacheEntry{resources: resources, at: entry.at}
+			if i := slices.IndexFunc(resources, func(r resourceJSON) bool { return r.Name == res.Name }); i >= 0 {
+				resources[i] = *res
+			} else {
+				resources = append(resources, *res)
+			}
 		}
-		a.resourceCacheMu.Unlock()
+		a.resourceCache[workspaceName] = resourceCacheEntry{resources: resources, at: entry.at}
 	}
+	a.resourceCacheMu.Unlock()
 
-	slog.Info("patched guest resource", "workspace", workspaceName, "name", resourceName, "withSql", req.WithSql, "withCache", req.WithCache)
+	slog.Info("patched guest resource", "workspace", workspaceName, "name", resourceName, "replicas", replicas, "withCache", req.WithCache, "withSql", req.WithSql, "withNoSql", req.WithNoSql, "withStorage", req.WithStorage)
 	w.WriteHeader(http.StatusNoContent)
 }
 

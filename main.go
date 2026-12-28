@@ -115,7 +115,7 @@ func (a *app) takeGuestPhaseWrite(name string) bool {
 	return true
 }
 
-// takeGuestPatchWrite reports whether workspace name still has connection changes left.
+// takeGuestPatchWrite reports whether workspace name still has changes left.
 // Each one is a GitHub commit and a redeploy of the sandbox's Api.
 func (a *app) takeGuestPatchWrite(name string) bool {
 	a.guestMetaMu.Lock()

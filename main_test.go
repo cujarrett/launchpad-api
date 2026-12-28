@@ -204,7 +204,7 @@ func TestRenderResource_WorkflowSandbox(t *testing.T) {
 	wf, err := RenderResource(writeRequest{
 		Kind:   "WorkflowSpace",
 		Name:   "neon-volcano-workflow-space",
-		Params: buildGuestParams("guest-neon-volcano", "neon-volcano-workflow-space", "WorkflowSpace", "", nil, false, false),
+		Params: buildGuestParams("guest-neon-volcano", "neon-volcano-workflow-space", "WorkflowSpace", "", nil, guestDemo{}),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -546,8 +546,8 @@ func TestRenderGuestDemo_FullApiDemoIsOneCommit(t *testing.T) {
 			t.Errorf("%s does not declare %q:\n%s", kind, want, specs[kind])
 		}
 	}
-	if got := strings.Join(kinds, ","); got != "ObjectStorage,Sql,NoSql,Spa,Api" {
-		t.Fatalf("kinds = %s, want ObjectStorage,Sql,NoSql,Spa,Api", got)
+	if got := strings.Join(kinds, ","); got != "ObjectStorage,NoSql,Spa,Api" {
+		t.Fatalf("kinds = %s, want ObjectStorage,NoSql,Spa,Api", got)
 	}
 	if len(names) != len(files) {
 		t.Fatalf("%d names for %d files", len(names), len(files))
