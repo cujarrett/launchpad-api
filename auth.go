@@ -29,8 +29,9 @@ type authMiddleware struct {
 
 func newAuthMiddleware(ctx context.Context) (*authMiddleware, error) {
 	if os.Getenv("ENTRA_AUTH_DISABLED") == "true" {
-		if os.Getenv("PORT") == "443" {
-			return nil, fmt.Errorf("auth: ENTRA_AUTH_DISABLED=true is not permitted on port 443")
+		// Kubernetes sets this in every pod, so a deployed copy can never run without sign-in.
+		if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+			return nil, errors.New("auth: ENTRA_AUTH_DISABLED=true is not permitted in a cluster")
 		}
 		slog.Error("⚠️  AUTH DISABLED - all requests granted Contributor - development only")
 		return &authMiddleware{disabled: true, tickets: newTicketStore()}, nil

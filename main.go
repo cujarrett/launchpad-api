@@ -431,7 +431,7 @@ func (a *app) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
 	}
 	tenant := r.PathValue("name")
 	resource := r.PathValue("resource")
-	if !validWorkspaceName.MatchString(tenant) || !validWorkspaceName.MatchString(resource) {
+	if !validWorkspaceName.MatchString(tenant) || !validWorkspaceName.MatchString(resource) || isInfraFile(resource+".yaml") {
 		http.Error(w, "invalid workspace or resource name", http.StatusBadRequest)
 		return
 	}

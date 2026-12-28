@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -551,5 +552,32 @@ func TestRenderGuestDemo_FullApiDemoIsOneCommit(t *testing.T) {
 	}
 	if len(names) != len(files) {
 		t.Fatalf("%d names for %d files", len(names), len(files))
+	}
+}
+
+func TestDeleteResource_RefusesInfraFiles(t *testing.T) {
+	for _, name := range []string{"namespace", "guest"} {
+		req := httptest.NewRequest(http.MethodDelete, "/", nil)
+		req = req.WithContext(context.WithValue(req.Context(), rolesKey, []string{"Contributor"}))
+		req.SetPathValue("name", "shop")
+		req.SetPathValue("resource", name)
+		rec := httptest.NewRecorder()
+		// No GitHub client: a request that got past the check would panic.
+		(&app{}).handleDeleteResource(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("delete %s = %d, want 400", name, rec.Code)
+		}
+	}
+}
+
+func TestAuthDisabled_IsRefusedInACluster(t *testing.T) {
+	t.Setenv("ENTRA_AUTH_DISABLED", "true")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	if _, err := newAuthMiddleware(t.Context()); err != nil {
+		t.Errorf("local dev: %v", err)
+	}
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	if _, err := newAuthMiddleware(t.Context()); err == nil {
+		t.Error("sign-in was off inside a cluster")
 	}
 }

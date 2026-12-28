@@ -61,7 +61,7 @@ Each sandbox has limits too. The numbers are constants in `guest.go`. Traefik ra
 
 A sandbox name is one word from each of two lists in `guest.go`. The Launchpad UI holds the same lists, so a new word goes in both.
 
-`ENTRA_AUTH_DISABLED=true` bypasses JWT validation for local dev - blocked on port 443 in production.
+`ENTRA_AUTH_DISABLED=true` bypasses JWT validation for local dev - refused inside a cluster.
 
 ## Local dev
 
@@ -97,7 +97,7 @@ curl http://localhost:8080/healthz
 | `ENTRA_TENANT_ID` | yes | Azure Entra ID tenant GUID |
 | `ENTRA_API_CLIENT_ID` | yes | Client ID of the API app registration |
 | `PORT` | no | HTTP listen port (default `8080`) |
-| `ENTRA_AUTH_DISABLED` | no | `true` to skip JWT validation - blocked on port 443 |
+| `ENTRA_AUTH_DISABLED` | no | `true` to skip JWT validation - refused inside a cluster |
 | `GUEST_IMAGE` | no | Container image for guest API deployments |
 | `GUEST_SPA_IMAGE` | no | Container image for guest SPA deployments |
 | `LOKI_URL` | no | Loki base URL for the sandbox map pins (default `http://loki.monitoring.svc.cluster.local:3100`). For local dev, port-forward Loki and set `http://localhost:3100`. |
