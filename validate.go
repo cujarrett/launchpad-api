@@ -29,6 +29,9 @@ func validate(req writeRequest) error {
 	if !validWorkspaceName.MatchString(req.Name) {
 		return fmt.Errorf("invalid resource name: must be lowercase alphanumeric with hyphens, max 63 chars")
 	}
+	if isInfraFile(req.Name + ".yaml") {
+		return fmt.Errorf("the platform uses the name %s for its own file. Pick another name", req.Name)
+	}
 
 	p := req.Params
 	if p == nil {

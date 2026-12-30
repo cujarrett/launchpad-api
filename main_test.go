@@ -62,6 +62,15 @@ func TestValidate_InvalidName(t *testing.T) {
 	}
 }
 
+func TestValidate_PlatformFileName(t *testing.T) {
+	for _, name := range []string{"namespace", "guest"} {
+		err := validate(writeRequest{Kind: "NoSql", Name: name})
+		if err == nil || !strings.Contains(err.Error(), "Pick another name") {
+			t.Errorf("%s: expected a refusal, got %v", name, err)
+		}
+	}
+}
+
 func TestValidate_UnknownKind(t *testing.T) {
 	err := validate(writeRequest{Kind: "XFoo", Name: "my-resource"})
 	if err == nil || !strings.Contains(err.Error(), "unknown kind") {
