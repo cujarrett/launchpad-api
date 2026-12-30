@@ -33,19 +33,19 @@ All application code lives in the repo root, with no subdirectories.
 |---|---|
 | `main.go` | Startup, config, routing, graceful shutdown |
 | `auth.go` | Azure Entra ID JWT middleware (JWKS validation, app role extraction) |
-| `github.go` | GitHub Contents API client (list, read, write, delete files) |
-| `workspaces.go` | `GET /api/workspaces` and `GET /api/workspaces/{name}/resources` handlers |
-| `write.go` | `POST` and `DELETE` workspace/resource handlers |
+| `github.go` | GitHub Contents API client (list and read files) |
+| `workspaces.go` | The workspace list held in memory, and the handlers that list, create and delete workspaces |
+| `write.go` | GitHub writes: change or delete one file, or commit several at once |
 | `edit.go` | `PATCH` resource handler. Changes only the settings sent, keeps the rest of the file, and commits it to homelab-workspaces |
 | `render.go` | YAML rendering from schema + user params |
 | `schema.go` | `GET /api/schema/{kind}` handler, which returns the JSON schema for a resource kind |
-| `watcher.go` | Kubernetes dynamic client watch loop, feeds the broadcaster |
+| `watcher.go` | Kubernetes informers for every platform kind and sandbox pod, feeds the broadcaster |
 | `broadcaster.go` | Fan-out SSE broadcaster for `GET /api/status/watch` |
 | `sse_ticket.go` | Short-lived, single-use tickets that let the browser open the SSE stream |
 | `guest.go` | Guest sandbox handlers under `/api/guest/` |
 | `locations.go` | `GET /api/guest/locations`, the pins for the sandbox map, read from Loki |
 | `baseline.go` | `GET /api/guest/baseline`, the usual latency of each data store, read from Prometheus |
-| `series.go` | Query and refresh loop, shared by the two files above |
+| `series.go` | Metric query for the two files above, and `keepFresh`, the refresh loop the workspace list uses too |
 | `validate.go` | Input validation for write requests |
 | `cleanup.go` | Guest sandbox cleanup on Temporal: a durable timer workflow per sandbox, and a sweep on a one-minute schedule |
 
@@ -53,9 +53,9 @@ All application code lives in the repo root, with no subdirectories.
 
 The API is a thin stateless layer between the Launchpad SPA, GitHub, and Kubernetes.
 
-- **Read path**: handlers call the GitHub Contents API to list/read YAML files and return JSON to the SPA.
+- **Read path**: the workspace list is refreshed from GitHub every 20 seconds and served from memory. Resource files are read from GitHub and kept for a while.
 - **Write path**: POST renders a new YAML file, PATCH edits lines in the existing one, and DELETE removes it. Each is one commit to `homelab-workspaces` via the GitHub Contents API. ArgoCD picks up the commit and reconciles the cluster.
-- **Status stream**: a Kubernetes dynamic client watch loop fans out resource status events to connected SSE clients via the broadcaster. GET requests are unauthenticated (read-only); write endpoints require the `Contributor` Entra app role.
+- **Status stream**: Kubernetes informers fan out resource status events to connected SSE clients via the broadcaster. GET requests are unauthenticated (read-only); write endpoints require the `Contributor` Entra app role.
 - **Auth**: JWT tokens are issued by Azure Entra ID. The middleware validates RS256 signature (JWKS from `login.microsoftonline.com`), issuer, audience (`ENTRA_API_CLIENT_ID`), and `access_as_user` scope, then extracts app roles into request context.
 
 ## Endpoints

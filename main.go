@@ -24,13 +24,8 @@ type app struct {
 	dynClient dynamic.Interface // nil if K8s unavailable
 	auth      *authMiddleware
 
-	wsCacheMu sync.Mutex
-	wsCache   []workspaceJSON
-	wsCacheAt time.Time
-
-	guestListCacheMu sync.Mutex
-	guestListCache   []guestWorkspaceJSON
-	guestListCacheAt time.Time
+	workspaces workspaceList
+	excluded   map[string]bool // workspaces left out of the list
 
 	resourceCacheMu sync.Mutex
 	resourceCache   map[string]resourceCacheEntry
@@ -47,9 +42,6 @@ type app struct {
 	// the cap check. Safe because launchpad-api runs one replica.
 	guestCreateMu sync.Mutex
 
-	// guestListLoadMu lets one request refresh the guest list while the rest wait for it.
-	guestListLoadMu sync.Mutex
-
 	guestPhaseSem chan struct{}
 
 	// Seconds from a guest's Build click to the whole demo ready, keyed by workspace.
@@ -62,15 +54,14 @@ type app struct {
 	cleanupSeconds float64
 	cleanupCount   int
 
-	// Last good guest gauges, served while GitHub is unreachable.
-	metricsMu   sync.Mutex
-	metricsLast []byte
-
 	sandboxPins   *sandboxPins
 	storeBaseline *storeBaseline
 
 	// temporal runs guest cleanup. Nil when TEMPORAL_ADDRESS is unset, as in local dev.
-	temporal client.Client
+	temporal          client.Client
+	temporalNamespace string
+
+	demoImages demoImages
 }
 
 // lockGuestMeta returns a per-workspace mutex so concurrent phase updates to
@@ -130,19 +121,6 @@ func (a *app) takeGuestPatchWrite(name string) bool {
 	return true
 }
 
-// invalidateWorkspacesCache forces the next /api/workspaces request, and the
-// next loadGuestWorkspaces call, to fetch fresh data instead of serving a
-// cached listing.
-func (a *app) invalidateWorkspacesCache() {
-	a.wsCacheMu.Lock()
-	a.wsCacheAt = time.Time{}
-	a.wsCacheMu.Unlock()
-
-	a.guestListCacheMu.Lock()
-	a.guestListCacheAt = time.Time{}
-	a.guestListCacheMu.Unlock()
-}
-
 func main() {
 	port := envOrDefault("PORT", "8080")
 
@@ -180,6 +158,14 @@ func main() {
 		guestPhaseSem: make(chan struct{}, 4),
 		sandboxPins:   newSandboxPins(envOrDefault("LOKI_URL", "http://loki.monitoring.svc.cluster.local:3100")),
 		storeBaseline: newStoreBaseline(envOrDefault("PROMETHEUS_URL", "http://monitoring-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090")),
+
+		excluded:          parseExcluded(envOrDefault("LAUNCHPAD_EXCLUDED_WORKSPACES", "")),
+		temporalNamespace: envOrDefault("TEMPORAL_NAMESPACE", "default"),
+		demoImages: demoImages{
+			api:      envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest"),
+			spa:      envOrDefault("GUEST_SPA_IMAGE", "ghcr.io/cujarrett/demo-spa:latest"),
+			workflow: envOrDefault("GUEST_WORKFLOW_IMAGE", "ghcr.io/cujarrett/demo-workflow:latest"),
+		},
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -200,8 +186,9 @@ func main() {
 	}
 	a.temporal = tc
 	go auth.tickets.startSweeper(ctx)
-	go keepFresh(ctx, "sandbox pins", a.sandboxPins.refresh)
-	go keepFresh(ctx, "store baseline", a.storeBaseline.refresh)
+	go keepFresh(ctx, "workspaces", workspacesRefresh, a.refreshWorkspaces)
+	go keepFresh(ctx, "sandbox pins", seriesRefresh, a.sandboxPins.refresh)
+	go keepFresh(ctx, "store baseline", seriesRefresh, a.storeBaseline.refresh)
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/workspaces", a.handleListWorkspaces)
@@ -226,7 +213,6 @@ func main() {
 	mux.HandleFunc("GET /api/guest/locations", a.handleGuestLocations)
 	mux.HandleFunc("GET /api/guest/baseline", a.handleGuestBaseline)
 	mux.HandleFunc("POST /api/guest/workspaces", a.handleCreateGuestWorkspace)
-	mux.HandleFunc("POST /api/guest/workspaces/{name}/resources/batch", a.handleCreateGuestResourceBatch)
 	mux.HandleFunc("PATCH /api/guest/workspaces/{name}/resources/{resource}", a.handlePatchGuestResource)
 	mux.HandleFunc("POST /api/guest/workspaces/{name}/phases", a.handleRecordGuestPhase)
 	mux.HandleFunc("GET /api/guest/workspaces/{name}/cleanup", a.handleGuestCleanup)

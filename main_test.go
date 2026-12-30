@@ -205,7 +205,7 @@ func TestRenderResource_WorkflowSandbox(t *testing.T) {
 	wf, err := RenderResource(writeRequest{
 		Kind:   "WorkflowSpace",
 		Name:   "neon-volcano-workflow-space",
-		Params: buildGuestParams("guest-neon-volcano", "neon-volcano-workflow-space", "WorkflowSpace", "", nil, guestDemo{}),
+		Params: demoImages{}.guestParams("guest-neon-volcano", "WorkflowSpace"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -378,11 +378,15 @@ func TestExtractStatus_ComposedKinds(t *testing.T) {
 }
 
 func TestGuestListAllowsAnyOrigin(t *testing.T) {
-	a := &app{guestListCache: []guestWorkspaceJSON{}, guestListCacheAt: time.Now()}
+	a := &app{}
+	a.workspaces.store(nil)
 	rec := httptest.NewRecorder()
 	a.handleListGuestWorkspaces(rec, httptest.NewRequest(http.MethodGet, "/api/guest/workspaces", nil))
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Fatalf("Access-Control-Allow-Origin = %q, want *", got)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "[]" {
+		t.Fatalf("no sandboxes = %s, want []", got)
 	}
 }
 
@@ -416,15 +420,9 @@ func (f fakeContents) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 }
 
-// knownGuest puts a running sandbox in the cached guest list, as a create does.
+// knownGuest puts a running sandbox in the list, as a create does.
 func knownGuest(a *app, name string) {
-	now := time.Now().UTC()
-	a.guestListCache = append(a.guestListCache, guestWorkspaceJSON{
-		Name:      name,
-		CreatedAt: now.Format(time.RFC3339),
-		ExpiresAt: now.Add(guestTTL).Format(time.RFC3339),
-	})
-	a.guestListCacheAt = time.Now()
+	a.workspaces.store([]workspace{{Name: name, CreatedAt: time.Now().UTC().Format(time.RFC3339)}})
 }
 
 func TestListResources_FailedFetchIsAnErrorAndNotCached(t *testing.T) {
@@ -469,24 +467,6 @@ func TestListResources_EmptyListIsNotCached(t *testing.T) {
 	}
 }
 
-func TestGuestBatch_RefusesASecondBuild(t *testing.T) {
-	gh := newGithubClient("token", "", "foo", "bar")
-	gh.client.Transport = fakeContents{
-		"guest-cosmic-taco": `[{"name":"guest.yaml","type":"file"},{"name":"cosmic-taco-api.yaml","type":"file"}]`,
-	}
-	a := &app{gh: gh}
-	knownGuest(a, "guest-cosmic-taco")
-
-	req := httptest.NewRequest(http.MethodPost, "/api/guest/workspaces/guest-cosmic-taco/resources/batch", strings.NewReader(`{"kind":"Api"}`))
-	req.SetPathValue("name", "guest-cosmic-taco")
-	rec := httptest.NewRecorder()
-	a.handleCreateGuestResourceBatch(rec, req)
-
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want 409", rec.Code)
-	}
-}
-
 func TestGuestCreate_RefusesAKindGuestsCannotPick(t *testing.T) {
 	a := &app{}
 	req := httptest.NewRequest(http.MethodPost, "/api/guest/workspaces", strings.NewReader(`{"name":"foo-bar","kind":"Wordpress"}`))
@@ -498,25 +478,8 @@ func TestGuestCreate_RefusesAKindGuestsCannotPick(t *testing.T) {
 	}
 }
 
-func TestGuestMetaYAML_StampsTheClickWithADemo(t *testing.T) {
-	now := time.Date(2026, 12, 4, 23, 52, 20, 0, time.UTC)
-	var meta struct {
-		CreatedAt  string            `yaml:"createdAt"`
-		PhaseTimes map[string]string `yaml:"phaseTimes"`
-	}
-	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, true)), &meta); err != nil {
-		t.Fatal(err)
-	}
-	if meta.PhaseTimes["0"] != meta.CreatedAt || meta.CreatedAt != "2026-12-04T23:52:20Z" {
-		t.Fatalf("phase 0 = %q, createdAt = %q, want both 2026-12-04T23:52:20Z", meta.PhaseTimes["0"], meta.CreatedAt)
-	}
-	if err := yaml.Unmarshal([]byte(guestMetaYAML(now, false)), &meta); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestRenderGuestDemo_FullApiDemoIsOneCommit(t *testing.T) {
-	files, names, err := renderGuestDemo("guest-foo-bar", fullGuestDemo("Api"), nil)
+	files, names, err := demoImages{}.renderGuestDemo("guest-foo-bar", "Api")
 	if err != nil {
 		t.Fatal(err)
 	}

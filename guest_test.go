@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"go.temporal.io/sdk/testsuite"
 )
 
 // fakeRepo is a small in-memory GitHub repo: the Contents API and the Git Data API.
@@ -107,10 +109,10 @@ func (f *fakeRepo) addGuest(name string) {
 	slug := strings.TrimPrefix(name, guestPrefix)
 	api, _ := RenderResource(writeRequest{
 		Workspace: name, Kind: "Api", Name: slug + "-api",
-		Params: buildGuestParams(name, slug+"-api", "Api", "ghcr.io/cujarrett/demo-api:latest", nil, guestDemo{}),
+		Params: guestStoreParams(name, "ghcr.io/cujarrett/demo-api:latest", guestStores{}),
 	})
 	f.files[name+"/namespace.yaml"] = RenderNamespace(name)
-	f.files[name+"/guest.yaml"] = guestMetaYAML(time.Now().UTC(), false)
+	f.files[name+"/guest.yaml"] = "createdAt: \"" + time.Now().UTC().Format(time.RFC3339) + "\"\n"
 	f.files[name+"/"+slug+"-api.yaml"] = api
 }
 
@@ -121,6 +123,7 @@ func newGuestApp(repo *fakeRepo) *app {
 		gh:            gh,
 		resourceCache: map[string]resourceCacheEntry{},
 		guestPhaseSem: make(chan struct{}, 4),
+		demoImages:    demoImages{api: "ghcr.io/cujarrett/demo-api:latest", spa: "spa", workflow: "workflow"},
 	}
 }
 
@@ -162,8 +165,12 @@ func TestGuestCreate_OnlyTakesNamesFromTheWordLists(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("a listed name: status = %d, want 201", rec.Code)
 	}
-	if _, ok := repo.files["guest-cosmic-taco/guest.yaml"]; !ok {
-		t.Fatal("the sandbox was not committed")
+	meta, err := parseGuestMeta([]byte(repo.files["guest-cosmic-taco/guest.yaml"]))
+	if err != nil {
+		t.Fatalf("guest.yaml: %v", err)
+	}
+	if meta.PhaseTimes["0"] != meta.CreatedAt {
+		t.Fatalf("guest.yaml = %+v, want the click stamped as phase 0", meta)
 	}
 }
 
@@ -195,22 +202,227 @@ func TestGuestCreate_ConcurrentCreatesStayInsideTheCap(t *testing.T) {
 	}
 }
 
-func TestLoadGuestWorkspaces_KeepsANewSandboxGitHubHasNotListedYet(t *testing.T) {
-	// An empty repo stands in for a root listing that lags the create commit.
-	a := newGuestApp(&fakeRepo{files: map[string]string{}})
-	now := time.Now().UTC()
-	fresh := guestWorkspaceJSON{Name: "guest-cosmic-taco", CreatedAt: now.Format(time.RFC3339)}
-	old := guestWorkspaceJSON{Name: "guest-golden-llama", CreatedAt: now.Add(-2 * guestListLag).Format(time.RFC3339)}
-	a.guestListCache = []guestWorkspaceJSON{old, fresh}
-	a.invalidateWorkspacesCache()
+func names(items []workspace) string {
+	out := make([]string, 0, len(items))
+	for _, ws := range items {
+		out = append(out, ws.Name)
+	}
+	return strings.Join(out, ",")
+}
 
-	guests, err := a.loadGuestWorkspaces(context.Background())
-	if err != nil {
+func TestRefresh_KeepsANewSandboxGitHubHasNotListedYet(t *testing.T) {
+	// The empty listing stands in for GitHub lagging the create commit.
+	a := newGuestApp(&fakeRepo{files: map[string]string{}})
+	created := workspace{Name: "guest-cosmic-taco", CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	a.workspaces.store([]workspace{{Name: "guest-golden-llama"}})
+	a.workspaces.record(created.Name, &created)
+
+	if err := a.refreshWorkspaces(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(guests) != 1 || guests[0].Name != fresh.Name {
-		t.Fatalf("guests = %+v, want only the sandbox made a moment ago", guests)
+	if items, _ := a.workspaces.get(); names(items) != created.Name {
+		t.Fatalf("list = %s, want only the sandbox made a moment ago", names(items))
 	}
+	// Once the minute is up, GitHub is right again.
+	a.workspaces.recent[created.Name] = recentChange{at: time.Now().Add(-workspacesLag), ws: &created}
+	if err := a.refreshWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if items, _ := a.workspaces.get(); len(items) != 0 {
+		t.Fatalf("list = %s, want it empty", names(items))
+	}
+}
+
+// duringRead runs change once, after GitHub has read guest.yaml and before the answer arrives.
+type duringRead struct {
+	*fakeRepo
+	change func()
+}
+
+func (d *duringRead) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := d.fakeRepo.RoundTrip(r)
+	if change := d.change; change != nil && strings.HasSuffix(r.URL.Path, "/guest.yaml") {
+		d.change = nil
+		change()
+	}
+	return resp, err
+}
+
+func TestRefresh_ADeletedSandboxStaysGone(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	a := newGuestApp(repo)
+	a.gh.client.Transport = &duringRead{repo, func() {
+		if err := a.deleteGuestWorkspaceFiles(context.Background(), "guest-cosmic-taco"); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	if err := a.refreshWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if items, _ := a.workspaces.get(); len(items) != 0 {
+		t.Fatalf("list = %s, want the deleted sandbox gone", names(items))
+	}
+}
+
+func TestRefresh_AReusedNameKeepsTheNewSandbox(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	repo.files["guest-cosmic-taco/guest.yaml"] = "createdAt: \"2026-01-02T03:00:00Z\"\n"
+	a := newGuestApp(repo)
+	a.gh.client.Transport = &duringRead{repo, func() {
+		if err := a.deleteGuestWorkspaceFiles(context.Background(), "guest-cosmic-taco"); err != nil {
+			t.Error(err)
+		}
+		a.workspaces.store(nil)
+		if rec := createGuest(a, `{"name":"cosmic-taco","kind":"Api"}`); rec.Code != http.StatusCreated {
+			t.Errorf("create = %d, want 201", rec.Code)
+		}
+	}}
+
+	if err := a.refreshWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := a.workspaces.get()
+	if len(items) != 1 || time.Now().After(items[0].expiresAt()) {
+		t.Fatalf("list = %+v, want only the new sandbox", items)
+	}
+}
+
+func TestRefresh_AFailureKeepsTheLastGoodList(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	a := newGuestApp(repo)
+	if err := a.refreshWorkspaces(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	a.gh.client.Transport = fakeGitHub(http.StatusInternalServerError)
+	if err := a.refreshWorkspaces(t.Context()); err == nil {
+		t.Fatal("a failed refresh reported success")
+	}
+	rec := httptest.NewRecorder()
+	a.handleListWorkspaces(rec, httptest.NewRequest(http.MethodGet, "/api/workspaces", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "guest-cosmic-taco") {
+		t.Fatalf("status = %d, body = %s, want the last good list", rec.Code, rec.Body)
+	}
+}
+
+func TestPages_NeverWaitForGitHubOnceLoaded(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{"launchpad/namespace.yaml": "x", "hidden/namespace.yaml": "x"}}
+	a := newGuestApp(repo)
+	a.excluded = parseExcluded("hidden, other")
+	a.bcast = newBroadcaster()
+	if rec := createGuest(a, `{"name":"cosmic-taco","kind":"Api"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create = %d, want 201", rec.Code)
+	}
+	a.bcast.publish(ResourceStatus{Workspace: "guest-cosmic-taco", Kind: "Api", Name: "cosmic-taco-api"})
+	a.bcast.publish(ResourceStatus{Workspace: "guest-cosmic-taco", Kind: "Pod", Name: "cosmic-taco-api-1"})
+	before, _ := repo.counts()
+
+	get := func(h http.HandlerFunc, name string) string {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.SetPathValue("name", name)
+		rec := httptest.NewRecorder()
+		h(rec, req)
+		return rec.Body.String()
+	}
+	list := get(a.handleListWorkspaces, "")
+	for _, want := range []string{`"name":"launchpad","isGuest":false}`, `"name":"guest-cosmic-taco","isGuest":true,"expiresAt":`, `"phaseTimes":{"0":`} {
+		if !strings.Contains(list, want) {
+			t.Errorf("list is missing %s: %s", want, list)
+		}
+	}
+	if strings.Contains(list, "hidden") {
+		t.Errorf("an excluded workspace is listed: %s", list)
+	}
+	if got := get(a.handleListResources, "guest-cosmic-taco"); strings.Count(got, `"kind"`) != 5 {
+		t.Errorf("resources = %s, want the demo's five", got)
+	}
+	metrics := get(a.handleMetrics, "")
+	for _, want := range []string{"launchpad_guest_workspace_count 1\n", "launchpad_guest_resource_count 1\n"} {
+		if !strings.Contains(metrics, want) {
+			t.Errorf("metrics missing %q:\n%s", want, metrics)
+		}
+	}
+	if after, _ := repo.counts(); after != before {
+		t.Errorf("%d GitHub calls for pages that read memory, want 0", after-before)
+	}
+	// Written by this server, so it lasts the sandbox's whole life.
+	if left := time.Until(a.resourceCache["guest-cosmic-taco"].expires); left < guestTTL-time.Minute {
+		t.Errorf("the new sandbox's resources are kept for %s, want about %s", left, guestTTL)
+	}
+}
+
+func TestSweep_AGitHubOutageNeverCountsAgainstASandbox(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	repo.addGuest("guest-cosmic-taco")
+	a := newGuestApp(repo)
+	a.gh.client.Transport = noGuestReads{repo}
+	acts := &cleanupActivities{app: a}
+	var s testsuite.WorkflowTestSuite
+	env := s.NewTestActivityEnvironment()
+	env.RegisterActivity(acts.SweepGuests)
+	for range staleGuestSweepThreshold + 1 {
+		// An error here would make Temporal run the sweep again within seconds.
+		if _, err := env.ExecuteActivity(acts.SweepGuests); err != nil {
+			t.Fatalf("sweep: %v", err)
+		}
+	}
+	if len(repo.files) != 3 || len(a.staleGuestMisses) != 0 {
+		t.Fatalf("files = %v, misses = %v, want the live sandbox untouched", repo.files, a.staleGuestMisses)
+	}
+}
+
+// lostAnswer lands every write, then fails as if the answer never arrived.
+type lostAnswer struct{ *fakeRepo }
+
+func (l lostAnswer) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := l.fakeRepo.RoundTrip(r)
+	if r.Method == http.MethodPut {
+		return nil, context.DeadlineExceeded
+	}
+	return resp, err
+}
+
+func TestGuestPatch_ALostAnswerNeverLeavesOldSettingsOnScreen(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	a := newGuestApp(repo)
+	createGuest(a, `{"name":"cosmic-taco","kind":"Api"}`)
+	a.gh.client.Transport = lostAnswer{repo}
+	if rec := patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", `{"replicas":3}`); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	a.gh.client.Transport = repo
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.SetPathValue("name", "guest-cosmic-taco")
+	rec := httptest.NewRecorder()
+	a.handleListResources(rec, req)
+	if !strings.Contains(rec.Body.String(), `"replicas":3`) {
+		t.Fatalf("resources = %s, want the 3 copies that were committed", rec.Body)
+	}
+}
+
+func TestCreateWorkspace_LeavesGuestNamesToSandboxes(t *testing.T) {
+	repo := &fakeRepo{files: map[string]string{}}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"name":"guest-foo"}`))
+	req = req.WithContext(context.WithValue(req.Context(), rolesKey, []string{"Contributor"}))
+	rec := httptest.NewRecorder()
+	newGuestApp(repo).handleCreateWorkspace(rec, req)
+	if _, commits := repo.counts(); rec.Code != http.StatusUnprocessableEntity || commits != 0 {
+		t.Fatalf("status = %d with %d commits, want 422 with none", rec.Code, commits)
+	}
+}
+
+// noGuestReads fails every guest.yaml read, as a partial GitHub outage does.
+type noGuestReads struct{ *fakeRepo }
+
+func (n noGuestReads) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/guest.yaml") {
+		return fakeGitHub(http.StatusBadGateway).RoundTrip(r)
+	}
+	return n.fakeRepo.RoundTrip(r)
 }
 
 // hangUp cancels the visitor's request as the first guest.yaml read starts.
@@ -236,7 +448,7 @@ func TestCreateGuestWorkspace_AHangUpDoesNotLiftTheCap(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a.gh.client.Transport = hangUp{repo, cancel}
-	if guests, err := a.loadGuestWorkspaces(ctx); err == nil {
+	if guests, err := a.loadGuests(ctx); err == nil {
 		t.Fatalf("a cancelled load returned %d sandboxes and no error", len(guests))
 	}
 
@@ -247,19 +459,19 @@ func TestCreateGuestWorkspace_AHangUpDoesNotLiftTheCap(t *testing.T) {
 	}
 }
 
-func TestLoadGuestWorkspaces_SkipsASandboxBeingDeleted(t *testing.T) {
+func TestLoadGuests_SkipsASandboxBeingDeleted(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
 	repo.addGuest("guest-cosmic-taco")
 	repo.addGuest("guest-golden-llama")
 	delete(repo.files, "guest-golden-llama/guest.yaml")
 
-	guests, err := newGuestApp(repo).loadGuestWorkspaces(context.Background())
+	guests, err := newGuestApp(repo).loadGuests(context.Background())
 	if err != nil || len(guests) != 1 {
 		t.Fatalf("guests = %+v, err = %v, want only the live sandbox", guests, err)
 	}
 }
 
-func TestLoadGuestWorkspaces_ABurstRefreshesOnce(t *testing.T) {
+func TestLoadGuests_ABurstRefreshesOnce(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{}}
 	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
@@ -269,7 +481,7 @@ func TestLoadGuestWorkspaces_ABurstRefreshesOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = a.loadGuestWorkspaces(context.Background())
+			_, _ = a.loadGuests(context.Background())
 		}()
 	}
 	wg.Wait()
@@ -288,7 +500,7 @@ func TestGuestRoutes_UnknownNamesCostNoGitHubCall(t *testing.T) {
 	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 	// Warm the guest list, as any page load does.
-	if _, err := a.loadGuestWorkspaces(context.Background()); err != nil {
+	if _, err := a.loadGuests(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	callsBefore, _ := repo.counts()
@@ -299,7 +511,6 @@ func TestGuestRoutes_UnknownNamesCostNoGitHubCall(t *testing.T) {
 		body    string
 	}{
 		"phases": {a.handleRecordGuestPhase, http.MethodPost, `{"phase":"1"}`},
-		"batch":  {a.handleCreateGuestResourceBatch, http.MethodPost, `{"kind":"Api"}`},
 		"patch":  {a.handlePatchGuestResource, http.MethodPatch, `{"withSql":true}`},
 		"list":   {a.handleListResources, http.MethodGet, ""},
 	}
@@ -442,7 +653,7 @@ func TestGuestPatch_ConnectsAndDisconnectsStores(t *testing.T) {
 		repo.files["guest-cosmic-taco/cosmic-taco-"+store+".yaml"] = "x"
 	}
 	a := newGuestApp(repo)
-	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{resources: []resourceJSON{{Name: "cosmic-taco-api", Kind: "Api"}}, at: time.Now()}
+	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{resources: []resourceJSON{{Name: "cosmic-taco-api", Kind: "Api"}}, expires: time.Now().Add(guestTTL)}
 
 	for _, on := range []bool{true, false, true} {
 		patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", fmt.Sprintf(`{"withSql":%t,"withNoSql":%t,"withStorage":%t}`, on, !on, on))
@@ -497,7 +708,7 @@ func TestGuestPatch_UpdatesTheCachedList(t *testing.T) {
 	a := newGuestApp(repo)
 	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{
 		resources: []resourceJSON{{Name: "cosmic-taco-api", Kind: "Api", Spec: map[string]any{}}},
-		at:        time.Now(),
+		expires:   time.Now().Add(guestTTL),
 	}
 
 	patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", `{"withCache":true}`)
@@ -515,7 +726,7 @@ func TestDeleteGuestWorkspaceFiles_IsOneCommitAndSafeToRepeat(t *testing.T) {
 	repo := &fakeRepo{files: map[string]string{"launchpad/namespace.yaml": "x"}}
 	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
-	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{at: time.Now()}
+	a.resourceCache["guest-cosmic-taco"] = resourceCacheEntry{expires: time.Now().Add(guestTTL)}
 
 	for run := range 3 {
 		if err := a.deleteGuestWorkspaceFiles(context.Background(), "guest-cosmic-taco"); err != nil {
@@ -534,7 +745,7 @@ func TestDeleteGuestWorkspaceFiles_IsOneCommitAndSafeToRepeat(t *testing.T) {
 	}
 }
 
-func TestLoadGuestWorkspaces_BuildSeconds(t *testing.T) {
+func TestListGuests_BuildSeconds(t *testing.T) {
 	clicked := time.Now().UTC().Truncate(time.Second)
 	meta := "createdAt: \"" + clicked.Format(time.RFC3339) + "\"\nphaseTimes:\n  \"0\": \"" + clicked.Format(time.RFC3339) + "\"\n"
 	done := "doneAt: \"" + clicked.Add(32*time.Second).Format(time.RFC3339) + "\"\n"
@@ -548,8 +759,10 @@ func TestLoadGuestWorkspaces_BuildSeconds(t *testing.T) {
 		repo := &fakeRepo{files: map[string]string{}}
 		repo.addGuest("guest-cosmic-taco")
 		repo.files["guest-cosmic-taco/guest.yaml"] = tc.yaml
-		guests, err := newGuestApp(repo).loadGuestWorkspaces(context.Background())
-		if err != nil || len(guests) != 1 {
+		rec := httptest.NewRecorder()
+		newGuestApp(repo).handleListGuestWorkspaces(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		var guests []guestWorkspaceJSON
+		if err := json.NewDecoder(rec.Body).Decode(&guests); err != nil || len(guests) != 1 {
 			t.Fatalf("%s: guests = %+v, err = %v", name, guests, err)
 		}
 		if guests[0].BuildSeconds != tc.want {

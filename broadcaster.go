@@ -84,3 +84,17 @@ func (b *broadcaster) readyAt(workspace string) string {
 	}
 	return last
 }
+
+// resourceCount is how many resources a sandbox's files created.
+// Pods and the Cache inside an Api are made by the platform, so they don't count.
+func (b *broadcaster) resourceCount(workspace string) int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	n := 0
+	for _, s := range b.cache {
+		if s.Workspace == workspace && s.Kind != "Pod" && s.Kind != "Cache" {
+			n++
+		}
+	}
+	return n
+}

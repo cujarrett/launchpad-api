@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -104,6 +105,7 @@ func TestEditXR_TextCannotAddSettings(t *testing.T) {
 type deployingRepo struct {
 	content string
 	version int
+	deleted bool
 	deploy  func(string) string
 }
 
@@ -117,8 +119,11 @@ func (f *deployingRepo) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return reply(http.StatusNotFound, "{}")
 	}
+	if req.Method == http.MethodGet && f.deleted {
+		return reply(http.StatusNotFound, "{}")
+	}
 	if req.Method == http.MethodGet {
-		body, _ := json.Marshal(ghFileResponse{SHA: fmt.Sprint(f.version), Content: base64.StdEncoding.EncodeToString([]byte(f.content))})
+		body, _ := json.Marshal(map[string]string{"sha": fmt.Sprint(f.version), "content": base64.StdEncoding.EncodeToString([]byte(f.content))})
 		return reply(http.StatusOK, string(body))
 	}
 	if f.deploy != nil {
@@ -132,6 +137,10 @@ func (f *deployingRepo) RoundTrip(req *http.Request) (*http.Response, error) {
 	if put.SHA != fmt.Sprint(f.version) {
 		return reply(http.StatusConflict, "{}")
 	}
+	if req.Method == http.MethodDelete {
+		f.deleted = true
+		return reply(http.StatusOK, "{}")
+	}
 	raw, _ := base64.StdEncoding.DecodeString(put.Content)
 	f.content = string(raw)
 	f.version++
@@ -141,7 +150,7 @@ func (f *deployingRepo) RoundTrip(req *http.Request) (*http.Response, error) {
 func editApp(repo http.RoundTripper) http.Handler {
 	gh := newGithubClient("token", "", "foo", "bar")
 	gh.client.Transport = repo
-	a := &app{gh: gh, resourceCache: map[string]resourceCacheEntry{"foo": {at: time.Now()}}}
+	a := &app{gh: gh, resourceCache: map[string]resourceCacheEntry{"foo": {expires: time.Now().Add(resourcesTTL)}}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("PATCH /api/workspaces/{name}/resources/{resource}", a.handleEditResource)
 	mux.HandleFunc("POST /api/workspaces/{name}/resources", a.handleCreateResource)
@@ -162,6 +171,18 @@ func TestEditResource_KeepsADeployThatLandedMeanwhile(t *testing.T) {
 	}
 	if !strings.Contains(repo.content, "sha-2") || !strings.Contains(repo.content, "replicas: 3") {
 		t.Fatalf("lost a change:\n%s", repo.content)
+	}
+}
+
+func TestDeleteFile_SurvivesADeployThatLandedMeanwhile(t *testing.T) {
+	repo := &deployingRepo{content: editSample, deploy: func(s string) string { return s + "\n" }}
+	gh := newGithubClient("token", "", "foo", "bar")
+	gh.client.Transport = repo
+	if err := gh.deleteFile(t.Context(), "foo/foo-api.yaml", "delete"); err != nil || !repo.deleted {
+		t.Fatalf("deleted = %t, err = %v", repo.deleted, err)
+	}
+	if err := gh.deleteFile(t.Context(), "foo/foo-api.yaml", "delete"); !errors.Is(err, errNotFound) {
+		t.Fatalf("deleting a missing file: err = %v, want errNotFound", err)
 	}
 }
 

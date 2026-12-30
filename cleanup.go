@@ -110,10 +110,16 @@ func (c *cleanupActivities) SweepGuests(ctx context.Context) error {
 		}
 		activity.RecordHeartbeat(ctx, e.Name)
 
-		expiry := c.app.fetchGuestExpiry(ctx, e.Name)
-		if expiry == nil {
-			// Usually a workspace mid-creation. If guest.yaml stays missing across several
-			// sweeps, it is a leftover from a delete that failed partway through.
+		meta, err := c.app.readGuestMeta(ctx, e.Name)
+		if err != nil {
+			// GitHub not answering says nothing about the sandbox, so it is no miss.
+			// Failing the sweep would retry it in seconds, and count other sandboxes' misses too fast.
+			slog.Warn("guest sweep: read guest.yaml", "workspace", e.Name, "err", err)
+			continue
+		}
+		if meta.CreatedAt == "" {
+			// If guest.yaml stays missing across several sweeps, this is a leftover
+			// from a delete that failed partway through.
 			if misses := c.app.recordStaleGuestMiss(e.Name); misses >= staleGuestSweepThreshold {
 				slog.Warn("guest sweep: guest.yaml missing after repeated checks, removing leftover files", "workspace", e.Name, "misses", misses)
 				if err := c.app.deleteGuestWorkspaceFiles(ctx, e.Name); err != nil {
@@ -125,7 +131,7 @@ func (c *cleanupActivities) SweepGuests(ctx context.Context) error {
 			continue
 		}
 		c.app.clearStaleGuestMisses(e.Name)
-		if err := startCleanup(ctx, c.temporal, e.Name, *expiry); err != nil {
+		if err := startCleanup(ctx, c.temporal, e.Name, meta.expiresAt()); err != nil {
 			slog.Error("guest sweep: start cleanup", "workspace", e.Name, "err", err)
 			failed = append(failed, e.Name)
 		}
@@ -157,7 +163,7 @@ func (a *app) handleGuestCleanup(w http.ResponseWriter, r *http.Request) {
 	info := desc.RawResponse.GetWorkflowExecutionInfo()
 	writeJSON(w, map[string]string{
 		"workflowId": cleanupWorkflowID(name),
-		"namespace":  envOrDefault("TEMPORAL_NAMESPACE", "default"),
+		"namespace":  a.temporalNamespace,
 		"status":     strings.ToLower(strings.TrimPrefix(info.GetStatus().String(), "WORKFLOW_EXECUTION_STATUS_")),
 		"startedAt":  info.GetStartTime().AsTime().UTC().Format(time.RFC3339),
 	})
@@ -191,7 +197,7 @@ func (a *app) startCleanupWorker(ctx context.Context) (client.Client, error) {
 	// Lazy, so launchpad-api still starts while Temporal is briefly down.
 	tc, err := client.NewLazyClient(client.Options{
 		HostPort:        address,
-		Namespace:       envOrDefault("TEMPORAL_NAMESPACE", "default"),
+		Namespace:       a.temporalNamespace,
 		HeadersProvider: headers,
 		Logger:          slog.Default(),
 	})

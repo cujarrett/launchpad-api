@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 )
 
@@ -40,82 +39,54 @@ var commitIdentity = map[string]string{
 	"email": "344521357+homelab-workspaces-deployer[bot]@users.noreply.github.com",
 }
 
+// deleteFile removes a file, or returns errNotFound.
+func (c *githubClient) deleteFile(ctx context.Context, path, message string) error {
+	return c.editFile(ctx, path, message, func(old []byte) ([]byte, error) {
+		if old == nil {
+			return nil, errNotFound
+		}
+		return nil, nil
+	})
+}
+
 // editFile changes a file through edit, which gets nil when there is no file yet.
+// When edit returns nil, the file is deleted.
 // GitHub refuses a write when the file moved on, for example after a CI deploy.
 // The loop then reads the new version and applies the same change to that.
 func (c *githubClient) editFile(ctx context.Context, path, message string, edit func([]byte) ([]byte, error)) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/%s", c.owner, c.repo, path)
 	var err error
 	for attempt := range 4 {
 		time.Sleep(time.Duration(attempt) * 300 * time.Millisecond)
-		body := map[string]any{
-			"message":   message,
-			"committer": commitIdentity,
+		old, sha, readErr := c.readFile(ctx, path)
+		if readErr != nil && !errors.Is(readErr, errNotFound) {
+			return readErr
 		}
-		var file ghFileResponse
-		var old, changed []byte
-		if err = c.apiJSON(ctx, http.MethodGet, url, nil, &file); err == nil {
-			body["sha"] = file.SHA
-			if old, err = base64.StdEncoding.DecodeString(strings.ReplaceAll(file.Content, "\n", "")); err != nil {
-				return err
-			}
-		} else if githubStatus(err) != http.StatusNotFound {
-			return err
+		changed, editErr := edit(old)
+		if editErr != nil {
+			return editErr
 		}
-		if changed, err = edit(old); err != nil || (old != nil && bytes.Equal(changed, old)) {
-			return err
+
+		body := map[string]any{"message": message, "committer": commitIdentity}
+		if old != nil {
+			body["sha"] = sha
 		}
-		body["content"] = base64.StdEncoding.EncodeToString(changed)
-		if err = c.apiJSON(ctx, http.MethodPut, url, body, nil); githubStatus(err) != http.StatusConflict {
+		method := http.MethodPut
+		switch {
+		case changed == nil:
+			method = http.MethodDelete
+		case old != nil && bytes.Equal(changed, old):
+			return nil
+		default:
+			body["content"] = base64.StdEncoding.EncodeToString(changed)
+		}
+		if err = c.apiJSON(ctx, method, c.contentsURL(path), body, nil); githubStatus(err) != http.StatusConflict {
 			return err
 		}
 	}
 	return err
-}
-
-// deleteFile deletes a file from the GitHub repo.
-// SHA of the current file is required by the GitHub API.
-func (c *githubClient) deleteFile(ctx context.Context, path, message string) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/%s", c.owner, c.repo, path)
-
-	sha := c.currentSHA(ctx, url)
-	if sha == "" {
-		return fmt.Errorf("file not found or could not retrieve SHA: %s", path)
-	}
-
-	body := map[string]any{
-		"message":   message,
-		"sha":       sha,
-		"committer": commitIdentity,
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	c.setHeaders(req)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("github delete %s: status %d", path, resp.StatusCode)
-	}
-	return nil
 }
 
 // batchFile is one file to write, or delete, as part of an atomic multi-file commit.
@@ -271,22 +242,4 @@ func (c *githubClient) apiJSON(ctx context.Context, method, url string, body, ou
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
-}
-
-func (c *githubClient) currentSHA(ctx context.Context, url string) string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return ""
-	}
-	c.setHeaders(req)
-	resp, err := c.client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return ""
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var f ghFileResponse
-	if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
-		return ""
-	}
-	return f.SHA
 }

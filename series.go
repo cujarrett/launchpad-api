@@ -50,14 +50,14 @@ func querySeries(ctx context.Context, client *http.Client, endpoint, query strin
 	return body.Data.Result, nil
 }
 
-// keepFresh runs refresh at startup and then every few minutes, so requests only read memory.
+// keepFresh runs refresh at startup and then on a timer, so requests only read memory.
 // After a failure the last good answer stays, and the next try comes sooner.
-func keepFresh(ctx context.Context, name string, refresh func(context.Context) error) {
+func keepFresh(ctx context.Context, name string, every time.Duration, refresh func(context.Context) error) {
 	for {
-		wait := seriesRefresh
+		wait := every
 		if err := refresh(ctx); err != nil {
 			slog.Warn("refresh", "name", name, "err", err)
-			wait = seriesRetry
+			wait = min(every, seriesRetry)
 		}
 		select {
 		case <-ctx.Done():

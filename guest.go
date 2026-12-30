@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +12,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -60,32 +56,40 @@ func isGuestName(name string) bool {
 	return ok && slices.Contains(guestWords1, w1) && slices.Contains(guestWords2, w2)
 }
 
-// requireLiveGuest finds a running sandbox, or writes the error response and reports false.
-// It reads the cached guest list, so an unknown name costs no GitHub call.
-func (a *app) requireLiveGuest(ctx context.Context, w http.ResponseWriter, name string) (guestWorkspaceJSON, bool) {
+// requireLiveGuest reports whether name is a running sandbox, or writes the error response.
+// It reads the list in memory, so an unknown name costs no GitHub call.
+func (a *app) requireLiveGuest(ctx context.Context, w http.ResponseWriter, name string) bool {
 	if !isGuestName(name) {
 		http.Error(w, "not a guest workspace", http.StatusForbidden)
-		return guestWorkspaceJSON{}, false
+		return false
 	}
-	workspaces, err := a.loadGuestWorkspaces(ctx)
+	items, err := a.loadWorkspaces(ctx)
 	if err != nil {
 		slog.Error("find guest workspace: load workspaces", "err", err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
-		return guestWorkspaceJSON{}, false
+		return false
 	}
-	for _, ws := range workspaces {
-		if ws.Name != name {
-			continue
-		}
-		expiry, err := time.Parse(time.RFC3339, ws.ExpiresAt)
-		if err != nil || time.Now().After(expiry) {
-			http.Error(w, "guest workspace has expired", http.StatusGone)
-			return guestWorkspaceJSON{}, false
-		}
-		return ws, true
+	i := slices.IndexFunc(items, func(ws workspace) bool { return ws.Name == name })
+	if i < 0 {
+		http.Error(w, "not found", http.StatusNotFound)
+		return false
 	}
-	http.Error(w, "not found", http.StatusNotFound)
-	return guestWorkspaceJSON{}, false
+	if time.Now().After(items[i].expiresAt()) {
+		http.Error(w, "guest workspace has expired", http.StatusGone)
+		return false
+	}
+	return true
+}
+
+// loadGuests is the sandboxes in the workspace list, oldest first.
+func (a *app) loadGuests(ctx context.Context) ([]workspace, error) {
+	items, err := a.loadWorkspaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	guests := slices.DeleteFunc(slices.Clone(items), func(ws workspace) bool { return !ws.isGuest() })
+	slices.SortStableFunc(guests, func(a, b workspace) int { return strings.Compare(a.CreatedAt, b.CreatedAt) })
+	return guests, nil
 }
 
 type guestWorkspaceJSON struct {
@@ -112,38 +116,57 @@ func (a *app) handleListGuestWorkspaces(w http.ResponseWriter, r *http.Request) 
 	// Sandbox pages on <name>.mattjarrett.dev read their own expiry from here for a countdown.
 	// The list is already public and sends no credentials, so any origin may read it.
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	workspaces, err := a.loadGuestWorkspaces(r.Context())
+	guests, err := a.loadGuests(r.Context())
 	if err != nil {
 		slog.Error("list guest workspaces", "err", err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, workspaces)
+	out := make([]guestWorkspaceJSON, len(guests))
+	for i, ws := range guests {
+		took, _ := buildTime(ws.PhaseTimes["0"], a.guestDoneAt(ws))
+		out[i] = guestWorkspaceJSON{
+			Name:         ws.Name,
+			CreatedAt:    ws.CreatedAt,
+			ExpiresAt:    ws.expiresAt().Format(time.RFC3339),
+			BuildSeconds: int(took.Seconds()),
+		}
+	}
+	writeJSON(w, out)
 }
 
 // handleCreateGuestWorkspace creates a guest-<name> workspace (no auth required).
-// The body names the workspace and, optionally, its demo: {"name":"cosmic-factory","kind":"Api"}.
-// With a kind, the demo lands in the same commit, so the 10-minute clock starts with the build.
+// The body names the workspace and its demo: {"name":"cosmic-factory","kind":"Api"}.
+// The demo lands in the same commit, so the 10-minute clock starts with the build.
 func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	// Parse optional name suggestion from body.
 	var body struct {
 		Name string `json:"name"`
 		Kind string `json:"kind"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1*1024)
-	_ = json.NewDecoder(r.Body).Decode(&body) // ignore parse errors - name is optional
-	if body.Kind != "" && body.Kind != "Api" && body.Kind != "WorkflowSpace" {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if body.Kind != "Api" && body.Kind != "WorkflowSpace" {
 		http.Error(w, fmt.Sprintf("kind %q is not available in guest workspaces", body.Kind), http.StatusUnprocessableEntity)
+		return
+	}
+	// The browser picks the name, so its page can open before this call returns.
+	// Only a pair from the server's word lists is accepted.
+	fullName := guestPrefix + strings.TrimSpace(body.Name)
+	if !isGuestName(fullName) {
+		http.Error(w, "invalid or missing workspace name", http.StatusBadRequest)
 		return
 	}
 
 	a.guestCreateMu.Lock()
 	defer a.guestCreateMu.Unlock()
 
-	existing, err := a.loadGuestWorkspaces(ctx)
+	existing, err := a.loadGuests(ctx)
 	if err != nil {
 		slog.Error("create guest workspace: check cap", "err", err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
@@ -153,351 +176,180 @@ func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request)
 		http.Error(w, fmt.Sprintf("all %d sandboxes are in use - try again in a few minutes", guestMaxCount), http.StatusTooManyRequests)
 		return
 	}
-
-	usedNames := make(map[string]bool, len(existing))
-	for _, ws := range existing {
-		usedNames[ws.Name] = true
-	}
-
-	// The browser picks the name, so its page can open before this call returns.
-	// Only a pair from the server's word lists is accepted.
-	fullName := guestPrefix + strings.TrimSpace(body.Name)
-	if !isGuestName(fullName) {
-		http.Error(w, "invalid or missing workspace name", http.StatusBadRequest)
-		return
-	}
-	if usedNames[fullName] {
+	if slices.ContainsFunc(existing, func(ws workspace) bool { return ws.Name == fullName }) {
 		// Name is valid but already taken - tell the client so it can reroll.
 		http.Error(w, "that name is already in use - try another name", http.StatusConflict)
 		return
 	}
 
-	now := time.Now().UTC()
-	metaYAML := guestMetaYAML(now, body.Kind != "")
-
-	// namespace.yaml and guest.yaml must land together: a workspace with a
-	// namespace but no guest.yaml is invisible to loadGuestWorkspaces' used-name
-	// check, which lets a future create reuse this name while the leaked
-	// namespace is still live in the cluster. Two independent upsertFile calls
-	// used to write these concurrently, but concurrent single-file commits race
-	// on the branch tip and one can 409 (see upsertFilesAtomic's doc comment).
-	// Write both files in one atomic commit instead.
-	nsPath := fmt.Sprintf("%s/namespace.yaml", fullName)
-	metaPath := fmt.Sprintf("%s/guest.yaml", fullName)
-
-	// The client asks for this workspace's resources while the commit below is still
-	// in flight, and the directory 404s until it lands - a 502 to the browser. A new
-	// workspace has no resources anyway, so seed the answer rather than 502 the wait.
-	a.resourceCacheMu.Lock()
-	a.resourceCache[fullName] = resourceCacheEntry{resources: []resourceJSON{}, at: time.Now()}
-	a.resourceCacheMu.Unlock()
-
-	files := []batchFile{
-		{Path: nsPath, Content: RenderNamespace(fullName)},
-		{Path: metaPath, Content: metaYAML},
+	// Phase 0 is the click. The browser's own phase 0 write can land before this commit does.
+	now := time.Now().UTC().Format(time.RFC3339)
+	created := workspace{Name: fullName, CreatedAt: now, PhaseTimes: map[string]string{"0": now}}
+	metaYAML, err := yaml.Marshal(created.guestMeta)
+	if err != nil {
+		slog.Error("create guest workspace: write metadata", "workspace", fullName, "err", err)
+		http.Error(w, "render error", http.StatusInternalServerError)
+		return
 	}
-	commitMsg := "feat: create guest workspace " + fullName
+	demoFiles, demoNames, err := a.demoImages.renderGuestDemo(fullName, body.Kind)
+	if err != nil {
+		slog.Error("create guest workspace: render demo", "workspace", fullName, "err", err)
+		http.Error(w, "render error", http.StatusInternalServerError)
+		return
+	}
 	var demoResources []resourceJSON
-	if body.Kind != "" {
-		demoFiles, demoNames, err := renderGuestDemo(fullName, fullGuestDemo(body.Kind), nil)
-		if err != nil {
-			slog.Error("create guest workspace: render demo", "workspace", fullName, "err", err)
-			http.Error(w, "render error", http.StatusInternalServerError)
-			return
-		}
-		files = append(files, demoFiles...)
-		commitMsg += " (" + strings.Join(demoNames, ", ") + ")"
-		for _, f := range demoFiles {
-			if res := parseXR([]byte(f.Content)); res != nil {
-				demoResources = append(demoResources, *res)
-			}
+	for _, f := range demoFiles {
+		if res := parseXR([]byte(f.Content)); res != nil {
+			demoResources = append(demoResources, *res)
 		}
 	}
+
+	// The page asks for this workspace's resources while the commit below is still in
+	// flight, when GitHub has no such directory. An empty list is the right answer until then.
+	a.cacheResources(fullName, []resourceJSON{}, guestResourcesTTL)
+
+	// Everything lands in one commit. A namespace without its guest.yaml would be missing
+	// from the list, so its name could be handed out again while it still runs.
+	files := append([]batchFile{
+		{Path: fullName + "/namespace.yaml", Content: RenderNamespace(fullName)},
+		{Path: fullName + "/guest.yaml", Content: string(metaYAML)},
+	}, demoFiles...)
+	commitMsg := fmt.Sprintf("feat: create guest workspace %s (%s)", fullName, strings.Join(demoNames, ", "))
 	if err := a.gh.upsertFilesAtomic(ctx, files, commitMsg); err != nil {
 		slog.Error("create guest workspace", "workspace", fullName, "err", err)
 		http.Error(w, "failed to create workspace", http.StatusInternalServerError)
 		return
 	}
-	if len(demoResources) > 0 {
-		// GitHub can list a new directory without its files for a moment.
-		// The page reads its cards from here straight after this returns.
-		a.resourceCacheMu.Lock()
-		a.resourceCache[fullName] = resourceCacheEntry{resources: demoResources, at: time.Now()}
-		a.resourceCacheMu.Unlock()
-	}
-
-	created := guestWorkspaceJSON{
-		Name:      fullName,
-		CreatedAt: now.Format(time.RFC3339),
-		ExpiresAt: now.Add(guestTTL).Format(time.RFC3339),
-	}
-	a.invalidateWorkspacesCache()
-	// Seed the guest list with the new workspace rather than refetching. GitHub's
-	// root listing can lag a fresh directory, which would let the next create
-	// go past the cap.
-	a.guestListCacheMu.Lock()
-	a.guestListCache = append(append([]guestWorkspaceJSON{}, existing...), created)
-	a.guestListCacheAt = time.Now()
-	a.guestListCacheMu.Unlock()
+	// GitHub can list a new directory without its files for a moment, and the page reads
+	// its cards straight after this returns. Only this API writes these files, so what it
+	// just wrote stays right until the sandbox expires.
+	a.cacheResources(fullName, demoResources, guestTTL)
+	a.workspaces.record(fullName, &created)
 
 	// The cleanup timer starts now. If this fails, the next sweep starts it.
 	if a.temporal != nil {
-		if err := startCleanup(ctx, a.temporal, fullName, now.Add(guestTTL)); err != nil {
+		if err := startCleanup(ctx, a.temporal, fullName, created.expiresAt()); err != nil {
 			slog.Error("create guest workspace: start cleanup", "workspace", fullName, "err", err)
 		}
 	}
 
 	slog.Info("created guest workspace", "name", fullName)
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	writeJSON(w, created)
+	writeJSON(w, guestWorkspaceJSON{Name: fullName, CreatedAt: now, ExpiresAt: created.expiresAt().Format(time.RFC3339)})
 }
 
-// handleCreateGuestResourceBatch creates an Api or Spa plus any requested
-// add-ons (SQL, NoSQL, object storage, a paired SPA/API) in a single atomic commit.
-func (a *app) handleCreateGuestResourceBatch(w http.ResponseWriter, r *http.Request) {
-	workspaceName := r.PathValue("name")
-
-	r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
-	var req guestDemo
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON", http.StatusBadRequest)
-		return
-	}
-	if req.Kind != "Api" && req.Kind != "Spa" && req.Kind != "WorkflowSpace" {
-		http.Error(w, fmt.Sprintf("kind %q is not available in guest workspaces", req.Kind), http.StatusUnprocessableEntity)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-
-	if _, ok := a.requireLiveGuest(ctx, w, workspaceName); !ok {
-		return
-	}
-	entries, err := a.gh.listDir(ctx, workspaceName)
-	if err != nil {
-		slog.Error("create guest resource batch: list files", "err", err)
-		http.Error(w, "upstream error", http.StatusBadGateway)
-		return
-	}
-	// Each sandbox runs one demo. Without this, a repeat build adds a second copy of everything.
-	for _, e := range entries {
-		if !isInfraFile(e.Name) {
-			http.Error(w, "this sandbox already has its demo - reload to see it", http.StatusConflict)
-			return
-		}
-	}
-
-	files, createdNames, err := renderGuestDemo(workspaceName, req, entries)
-	if err != nil {
-		slog.Error("create guest resource batch: render", "err", err)
-		http.Error(w, "render error", http.StatusInternalServerError)
-		return
-	}
-
-	commitMsg := fmt.Sprintf("feat: create guest resources %s (%s)", workspaceName, strings.Join(createdNames, ", "))
-	if err := a.gh.upsertFilesAtomic(ctx, files, commitMsg); err != nil {
-		slog.Error("create guest resource batch", "workspace", workspaceName, "names", createdNames, "err", err)
-		http.Error(w, "failed to create resources", http.StatusInternalServerError)
-		return
-	}
-	// The sandbox held no resources until now, so these files are its whole list.
-	resources := make([]resourceJSON, 0, len(files))
-	for _, f := range files {
-		if res := parseXR([]byte(f.Content)); res != nil {
-			resources = append(resources, *res)
-		}
-	}
-	a.resourceCacheMu.Lock()
-	a.resourceCache[workspaceName] = resourceCacheEntry{resources: resources, at: time.Now()}
-	a.resourceCacheMu.Unlock()
-
-	slog.Info("created guest resources", "workspace", workspaceName, "names", createdNames)
-	w.WriteHeader(http.StatusCreated)
+// demoImages are the containers the two demos run.
+type demoImages struct {
+	api, spa, workflow string
 }
 
-// guestMetaYAML is a new sandbox's guest.yaml.
-func guestMetaYAML(now time.Time, withDemo bool) string {
-	meta := fmt.Sprintf("createdAt: %q\n", now.Format(time.RFC3339))
-	if withDemo {
-		// Phase 0 is the click. The browser's own phase 0 write can land before this commit does.
-		meta += fmt.Sprintf("phaseTimes:\n    \"0\": %q\n", now.Format(time.RFC3339))
-	}
-	return meta
+// guestStores is what a sandbox's Api connects to.
+type guestStores struct {
+	Cache   bool `json:"withCache"`
+	Sql     bool `json:"withSql"`
+	NoSql   bool `json:"withNoSql"`
+	Storage bool `json:"withStorage"`
 }
 
-// guestDemo is the demo a guest asked for. Only kind comes from the guest picker.
-// The add-on flags exist for the batch endpoint.
-type guestDemo struct {
-	Kind        string `json:"kind"`
-	WithCache   bool   `json:"withCache"`
-	WithSql     bool   `json:"withSql"`
-	WithNoSql   bool   `json:"withNoSql"`
-	WithStorage bool   `json:"withStorage"`
-	WithSpa     bool   `json:"withSpa"`
-	WithApi     bool   `json:"withApi"`
+// guestFileSuffix names each demo resource after its sandbox, such as cosmic-taco-api.
+var guestFileSuffix = map[string]string{
+	"Api":           "-api",
+	"Spa":           "-spa",
+	"Sql":           "-sql",
+	"NoSql":         "-nosql",
+	"ObjectStorage": "-store",
+	"WorkflowSpace": "-workflow-space",
 }
 
-// fullGuestDemo is what a picker card builds.
-func fullGuestDemo(kind string) guestDemo {
-	if kind == "Api" {
-		return guestDemo{Kind: kind, WithCache: true, WithSql: true, WithNoSql: true, WithStorage: true, WithSpa: true}
-	}
-	return guestDemo{Kind: kind}
-}
-
-// renderGuestDemo renders every file of one demo, ready for a single atomic commit.
-// entries is what the workspace already holds, so names and refs account for it.
-func renderGuestDemo(workspaceName string, req guestDemo, entries []ghEntry) ([]batchFile, []string, error) {
-	// The ordered plan of kinds to create, mirroring the guest-create UI.
-	var plan []string
-	switch req.Kind {
-	case "Api":
-		if req.WithStorage {
-			plan = append(plan, "ObjectStorage")
-		}
-		if req.WithSql {
-			plan = append(plan, "Sql")
-		}
-		if req.WithNoSql {
-			plan = append(plan, "NoSql")
-		}
-		if req.WithSpa {
-			plan = append(plan, "Spa")
-		}
-		plan = append(plan, "Api")
-	case "Spa":
-		if req.WithApi {
-			plan = append(plan, "Api")
-		}
-		plan = append(plan, "Spa")
-	case "WorkflowSpace":
+// renderGuestDemo renders every resource of one demo, and returns their names too.
+func (img demoImages) renderGuestDemo(workspaceName, demo string) ([]batchFile, []string, error) {
+	plan := []string{"ObjectStorage", "Sql", "NoSql", "Spa", "Api"}
+	if demo == "WorkflowSpace" {
 		// The demo-workflow image runs as the Api, so the pair is the whole demo.
-		// It takes no add-ons, whatever the request asked for.
 		plan = []string{"WorkflowSpace", "Api"}
-		req = guestDemo{Kind: req.Kind}
 	}
 
-	// Every name is picked up front, with the full sibling file list (existing plus
-	// about to be created), so the Api's refs are wired in a single pass.
-	allFileNames := make([]string, 0, len(entries)+len(plan))
-	for _, e := range entries {
-		if e.Type == "file" {
-			allFileNames = append(allFileNames, e.Name)
-		}
-	}
-	names := make(map[string]string, len(plan)) // kind -> resourceName
-	for _, kind := range plan {
-		name, err := generateGuestResourceName(kind, workspaceName, entries)
-		if err != nil {
-			return nil, nil, fmt.Errorf("generate name: %w", err)
-		}
-		names[kind] = name
-		allFileNames = append(allFileNames, name+".yaml")
-	}
-
+	slug := strings.TrimPrefix(workspaceName, guestPrefix)
 	files := make([]batchFile, 0, len(plan))
-	createdNames := make([]string, 0, len(plan))
+	names := make([]string, 0, len(plan))
 	for _, kind := range plan {
-		var guestImage string
+		var params map[string]any
 		switch {
-		case kind == "Spa":
-			guestImage = envOrDefault("GUEST_SPA_IMAGE", "ghcr.io/cujarrett/demo-spa:latest")
-		case req.Kind == "WorkflowSpace":
-			guestImage = envOrDefault("GUEST_WORKFLOW_IMAGE", "ghcr.io/cujarrett/demo-workflow:latest")
-		default:
-			guestImage = envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest")
-		}
-		resourceName := names[kind]
-		params := buildGuestParams(workspaceName, resourceName, kind, guestImage, allFileNames, req)
-		if req.Kind == "WorkflowSpace" && kind == "Api" {
+		case kind == "Api" && demo == "WorkflowSpace":
+			params = guestAPIParams(workspaceName, img.workflow)
 			// Two workers, so one can take over when the other is unplugged.
 			params["replicas"] = 2
-			params["workflowSpaceRef"] = names["WorkflowSpace"]
-			// demo-workflow serves /healthz only.
-			delete(params, "readinessCheckPath")
+			params["workflowSpaceRef"] = slug + guestFileSuffix["WorkflowSpace"]
+		case kind == "Api":
+			params = guestStoreParams(workspaceName, img.api, guestStores{Cache: true, Sql: true, NoSql: true, Storage: true})
+		default:
+			params = img.guestParams(workspaceName, kind)
 		}
-		rendered, err := RenderResource(writeRequest{
-			Workspace: workspaceName,
-			Kind:      kind,
-			Name:      resourceName,
-			Params:    params,
-		})
+		name := slug + guestFileSuffix[kind]
+		rendered, err := RenderResource(writeRequest{Workspace: workspaceName, Kind: kind, Name: name, Params: params})
 		if err != nil {
 			return nil, nil, fmt.Errorf("render %s: %w", kind, err)
 		}
-		files = append(files, batchFile{
-			Path:    fmt.Sprintf("%s/%s.yaml", workspaceName, resourceName),
-			Content: rendered,
-		})
-		createdNames = append(createdNames, resourceName)
+		files = append(files, batchFile{Path: fmt.Sprintf("%s/%s.yaml", workspaceName, name), Content: rendered})
+		names = append(names, name)
 	}
-	return files, createdNames, nil
+	return files, names, nil
 }
 
-// buildGuestParams generates all YAML template params for a guest resource.
-// All values are controlled by the server - guests supply only kind.
-// existingFiles is the list of filenames already present in the workspace.
-// demo says which stores the Api connects to. Each one also needs its file in the workspace.
-// The public host is the sandbox name, such as cosmic-taco.mattjarrett.dev.
-// Kyverno in the homelab repo holds a sandbox to these two hosts.
-func buildGuestParams(workspace, name, kind, image string, existingFiles []string, demo guestDemo) map[string]any {
-	p := map[string]any{
-		"namespace": workspace,
+// guestAPIParams are the settings every sandbox Api shares.
+// The public host is the sandbox name, such as cosmic-taco-api.mattjarrett.dev.
+// Kyverno in the homelab repo holds a sandbox to that host and the Spa's.
+func guestAPIParams(workspaceName, image string) map[string]any {
+	return map[string]any{
+		"namespace": workspaceName,
+		"image":     image,
+		"port":      8080,
+		"host":      strings.TrimPrefix(workspaceName, guestPrefix) + "-api.mattjarrett.dev",
 	}
-	hostName := strings.TrimPrefix(workspace, guestPrefix)
+}
+
+// guestStoreParams are the settings of the Api in the app demo, connected to the given stores.
+func guestStoreParams(workspaceName, image string, stores guestStores) map[string]any {
+	slug := strings.TrimPrefix(workspaceName, guestPrefix)
+	p := guestAPIParams(workspaceName, image)
+	p["readinessCheckPath"] = "/readyz"
+	p["callerSpa"] = slug + guestFileSuffix["Spa"]
+	if stores.Cache {
+		p["cache"] = true
+	}
+	if stores.Sql {
+		p["sqlRef"] = slug + guestFileSuffix["Sql"]
+	}
+	if stores.NoSql {
+		p["nosqlRef"] = slug + guestFileSuffix["NoSql"]
+	}
+	if stores.Storage {
+		p["objectStorageRefs"] = slug + guestFileSuffix["ObjectStorage"]
+	}
+	return p
+}
+
+// guestParams are the settings of every other demo resource. The guest chooses none of them.
+func (img demoImages) guestParams(workspaceName, kind string) map[string]any {
+	slug := strings.TrimPrefix(workspaceName, guestPrefix)
+	p := map[string]any{"namespace": workspaceName}
 	switch kind {
-	case "Api":
-		p["image"] = image
-		p["port"] = 8080
-		if demo.WithCache {
-			p["cache"] = true
-		}
-		p["host"] = hostName + "-api.mattjarrett.dev"
-		p["readinessCheckPath"] = "/readyz"
-		for _, f := range existingFiles {
-			base := strings.TrimSuffix(f, ".yaml")
-			// Support "{slug}-{kind}" names (e.g. "phantom-burrito-sql") and legacy short
-			// names ("sql").
-			if demo.WithSql && (base == "sql" || strings.HasSuffix(base, "-sql")) {
-				p["sqlRef"] = base
-			}
-			if demo.WithNoSql && (base == "nosql" || strings.HasSuffix(base, "-nosql")) {
-				p["nosqlRef"] = base
-			}
-			if demo.WithStorage && (base == "store" || strings.HasSuffix(base, "-store")) {
-				p["objectStorageRefs"] = base
-			}
-			if base == "spa" || strings.HasSuffix(base, "-spa") {
-				p["callerSpa"] = base
-			}
-		}
 	case "Spa":
-		p["image"] = image
-		p["host"] = hostName + ".mattjarrett.dev"
+		p["image"] = img.spa
+		p["host"] = slug + ".mattjarrett.dev"
 		// The page calls its API at /api/ on its own address.
-		for _, f := range existingFiles {
-			base := strings.TrimSuffix(f, ".yaml")
-			if base == "api" || strings.HasSuffix(base, "-api") {
-				p["proxiedApi"] = base
-			}
-		}
+		p["proxiedApi"] = slug + guestFileSuffix["Api"]
 		// demo-spa uses inline <style>/<script>, and reads its countdown from Launchpad.
 		p["contentSecurityPolicy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https://*.mattjarrett.dev; frame-ancestors 'none'; base-uri 'self';"
 	case "Sql":
 		p["backend"] = "private-cloud"
 		p["dataRetention"] = "delete"
 		p["storageSize"] = "1Gi"
-	case "NoSql":
-		p["dataRetention"] = "delete"
-	case "ObjectStorage":
+	case "NoSql", "ObjectStorage":
 		p["dataRetention"] = "delete"
 	case "WorkflowSpace":
-		p["description"] = "Launchpad sandbox " + workspace
-	case "Topic":
-		streamName := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
-		p["streamName"] = streamName
-		p["subjects"] = []string{name + ".*"}
+		p["description"] = "Launchpad sandbox " + workspaceName
 	}
 	return p
 }
@@ -510,18 +362,15 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 	workspaceName := r.PathValue("name")
 	resourceName := r.PathValue("resource")
 
-	if !validWorkspaceName.MatchString(resourceName) || (resourceName != "api" && !strings.HasSuffix(resourceName, "-api")) {
+	if !validWorkspaceName.MatchString(resourceName) || !strings.HasSuffix(resourceName, guestFileSuffix["Api"]) {
 		http.Error(w, "only Api resources can be patched", http.StatusBadRequest)
 		return
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 1*1024)
 	var req struct {
-		Replicas    int  `json:"replicas"`
-		WithCache   bool `json:"withCache"`
-		WithSql     bool `json:"withSql"`
-		WithNoSql   bool `json:"withNoSql"`
-		WithStorage bool `json:"withStorage"`
+		Replicas int `json:"replicas"`
+		guestStores
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
@@ -536,40 +385,28 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
-	if _, ok := a.requireLiveGuest(ctx, w, workspaceName); !ok {
+	if !a.requireLiveGuest(ctx, w, workspaceName) {
 		return
 	}
 
-	// Verify the resource file exists.
 	resourcePath := fmt.Sprintf("%s/%s.yaml", workspaceName, resourceName)
 	current, err := a.gh.fileContent(ctx, resourcePath)
-	if err != nil {
+	if errors.Is(err, errNotFound) {
 		http.NotFound(w, r)
 		return
 	}
-
-	// List all files in the workspace for auto-wiring nosqlRef/objectStorageRef.
-	entries, err := a.gh.listDir(ctx, workspaceName)
 	if err != nil {
-		slog.Error("patch guest resource: list files", "err", err)
+		slog.Error("patch guest resource: read", "path", resourcePath, "err", err)
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
-	fileNames := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e.Type == "file" {
-			fileNames = append(fileNames, e.Name)
-		}
-		// Re-rendering would swap the demo-workflow image for demo-api.
-		if strings.HasSuffix(e.Name, "-workflow-space.yaml") {
-			http.Error(w, "the workflow demo's API can't be changed", http.StatusConflict)
-			return
-		}
+	// Re-rendering would swap the demo-workflow image for demo-api.
+	if res := parseXR(current); res == nil || res.Spec["workflowSpaceRef"] != nil {
+		http.Error(w, "the workflow demo's API can't be changed", http.StatusConflict)
+		return
 	}
 
-	demo := guestDemo{Kind: "Api", WithCache: req.WithCache, WithSql: req.WithSql, WithNoSql: req.WithNoSql, WithStorage: req.WithStorage}
-	guestImage := envOrDefault("GUEST_IMAGE", "ghcr.io/cujarrett/demo-api:latest")
-	params := buildGuestParams(workspaceName, resourceName, "Api", guestImage, fileNames, demo)
+	params := guestStoreParams(workspaceName, a.demoImages.api, req.guestStores)
 	params["replicas"] = replicas
 	rendered, err := RenderResource(writeRequest{Workspace: workspaceName, Kind: "Api", Name: resourceName, Params: params})
 	if err != nil {
@@ -580,6 +417,7 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 
 	// Saving the settings the Api already has changes nothing, so it costs no commit.
 	if rendered == string(current) {
+		a.updateCachedResource(workspaceName, rendered)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -590,26 +428,38 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 
 	commitMsg := fmt.Sprintf("feat: change guest API %s/%s", workspaceName, resourceName)
 	if err := a.gh.upsertFile(ctx, resourcePath, commitMsg, rendered); err != nil {
+		// The commit can land even when the answer is lost, so the next read asks GitHub.
+		a.forgetResources(workspaceName)
 		slog.Error("patch guest resource: upsert", "workspace", workspaceName, "name", resourceName, "err", err)
 		http.Error(w, "failed to update resource", http.StatusInternalServerError)
 		return
 	}
 
-	// GitHub can serve the old file for a moment, so the cached list takes the new one now.
-	a.resourceCacheMu.Lock()
-	if entry, ok := a.resourceCache[workspaceName]; ok {
-		resources := slices.Clone(entry.resources)
-		for i, res := range resources {
-			if res.Name == resourceName {
-				resources[i] = *parseXR([]byte(rendered))
-			}
-		}
-		a.resourceCache[workspaceName] = resourceCacheEntry{resources: resources, at: entry.at}
-	}
-	a.resourceCacheMu.Unlock()
-
-	slog.Info("patched guest resource", "workspace", workspaceName, "name", resourceName, "replicas", replicas, "withCache", req.WithCache, "withSql", req.WithSql, "withNoSql", req.WithNoSql, "withStorage", req.WithStorage)
+	a.updateCachedResource(workspaceName, rendered)
+	slog.Info("patched guest resource", "workspace", workspaceName, "name", resourceName, "replicas", replicas, "stores", req.guestStores)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// updateCachedResource puts one file's new content in the cached list.
+// GitHub can serve the old file for a moment after a commit.
+func (a *app) updateCachedResource(workspaceName, content string) {
+	updated := parseXR([]byte(content))
+	if updated == nil {
+		return
+	}
+	a.resourceCacheMu.Lock()
+	defer a.resourceCacheMu.Unlock()
+	entry, ok := a.resourceCache[workspaceName]
+	if !ok {
+		return
+	}
+	entry.resources = slices.Clone(entry.resources)
+	for i, res := range entry.resources {
+		if res.Name == updated.Name {
+			entry.resources[i] = *updated
+		}
+	}
+	a.resourceCache[workspaceName] = entry
 }
 
 // handleRecordGuestPhase records a phase timestamp in guest.yaml.
@@ -636,7 +486,7 @@ func (a *app) handleRecordGuestPhase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, ok := a.requireLiveGuest(r.Context(), w, workspaceName); !ok {
+	if !a.requireLiveGuest(r.Context(), w, workspaceName) {
 		return
 	}
 
@@ -674,12 +524,8 @@ func (a *app) persistGuestPhase(ctx context.Context, workspaceName, phase string
 		return
 	}
 
-	var raw struct {
-		CreatedAt  string            `yaml:"createdAt"`
-		PhaseTimes map[string]string `yaml:"phaseTimes,omitempty"`
-		DoneAt     string            `yaml:"doneAt,omitempty"`
-	}
-	if err := yaml.Unmarshal(content, &raw); err != nil {
+	raw, err := parseGuestMeta(content)
+	if err != nil {
 		slog.Warn("record guest phase: parse metadata", "workspace", workspaceName, "err", err)
 		return
 	}
@@ -746,6 +592,11 @@ func (a *app) guestReadyAt(workspaceName, createdAt string) string {
 	return ""
 }
 
+// guestDoneAt is when a sandbox's build finished, or empty while it runs.
+func (a *app) guestDoneAt(ws workspace) string {
+	return cmp.Or(ws.DoneAt, a.guestReadyAt(ws.Name, ws.CreatedAt))
+}
+
 type guestReady struct {
 	demo    string
 	seconds float64
@@ -793,133 +644,6 @@ func (a *app) writeGuestReady(w io.Writer) {
 	}
 }
 
-// guestListCacheTTL bounds how stale the guest workspace list can be. loadGuestWorkspaces is on the critical path for every workspace
-// creation's capacity check, and is also polled by /metrics and the
-// cleanup loop - caching it keeps a burst of creations from each paying a
-// fresh multi-second GitHub fetch. Held generously long since create/delete
-// invalidate it immediately, so staleness is bounded by actual mutations.
-const guestListCacheTTL = 20 * time.Second
-
-// guestListLag is how long a new sandbox is trusted over a GitHub listing that omits it.
-const guestListLag = time.Minute
-
-// loadGuestWorkspaces lists all live guest-* workspaces with their expiry times,
-// sorted oldest-first (for the "hogging the sandbox" cap message).
-func (a *app) loadGuestWorkspaces(ctx context.Context) ([]guestWorkspaceJSON, error) {
-	a.guestListCacheMu.Lock()
-	if !a.guestListCacheAt.IsZero() && time.Since(a.guestListCacheAt) < guestListCacheTTL {
-		cached := a.guestListCache
-		a.guestListCacheMu.Unlock()
-		return cached, nil
-	}
-	a.guestListCacheMu.Unlock()
-
-	// One caller refreshes. The rest wait here, then read what it cached.
-	a.guestListLoadMu.Lock()
-	defer a.guestListLoadMu.Unlock()
-	a.guestListCacheMu.Lock()
-	previous := a.guestListCache
-	if !a.guestListCacheAt.IsZero() && time.Since(a.guestListCacheAt) < guestListCacheTTL {
-		a.guestListCacheMu.Unlock()
-		return previous, nil
-	}
-	a.guestListCacheMu.Unlock()
-
-	entries, err := a.gh.listDir(ctx, "")
-	if err != nil {
-		return nil, err
-	}
-
-	var dirs []ghEntry
-	for _, e := range entries {
-		if e.Type == "dir" && strings.HasPrefix(e.Name, guestPrefix) {
-			dirs = append(dirs, e)
-		}
-	}
-
-	// Fetching each workspace's guest.yaml is an independent GitHub API call -
-	// fan them out concurrently instead of one at a time.
-	entriesOut := make([]*guestWorkspaceJSON, len(dirs))
-	readErrs := make([]error, len(dirs))
-	var wg sync.WaitGroup
-	for i, e := range dirs {
-		wg.Add(1)
-		go func(idx int, name string) {
-			defer wg.Done()
-
-			metaContent, err := a.gh.fileContent(ctx, name+"/guest.yaml")
-			if err != nil {
-				slog.Warn("load guest meta", "workspace", name, "err", err)
-				// A sandbox being deleted has no guest.yaml, so it leaves the list.
-				if !errors.Is(err, errNotFound) {
-					readErrs[idx] = err
-				}
-				return
-			}
-
-			var meta struct {
-				CreatedAt  string            `yaml:"createdAt"`
-				PhaseTimes map[string]string `yaml:"phaseTimes"`
-				DoneAt     string            `yaml:"doneAt"`
-			}
-			if err := yaml.Unmarshal(metaContent, &meta); err != nil {
-				slog.Warn("parse guest meta", "workspace", name, "err", err)
-				return
-			}
-
-			t, err := time.Parse(time.RFC3339, meta.CreatedAt)
-			if err != nil {
-				slog.Warn("invalid guest createdAt", "workspace", name, "err", err)
-				return
-			}
-
-			took, _ := buildTime(meta.PhaseTimes["0"], cmp.Or(meta.DoneAt, a.guestReadyAt(name, meta.CreatedAt)))
-			entriesOut[idx] = &guestWorkspaceJSON{
-				Name:         name,
-				CreatedAt:    meta.CreatedAt,
-				ExpiresAt:    t.Add(guestTTL).Format(time.RFC3339),
-				BuildSeconds: int(took.Seconds()),
-			}
-		}(i, e.Name)
-	}
-	wg.Wait()
-
-	// The cap and the name check trust this list, so a partial one is never returned or cached.
-	// A visitor who hangs up mid-load cancels the reads and lands here.
-	if err := errors.Join(readErrs...); err != nil {
-		return nil, err
-	}
-
-	var result []guestWorkspaceJSON
-	listed := map[string]bool{}
-	for _, e := range entriesOut {
-		if e != nil {
-			result = append(result, *e)
-			listed[e.Name] = true
-		}
-	}
-	// GitHub's root listing can lag a new directory.
-	// A sandbox made in the last minute stays listed, so it still counts toward the cap.
-	for _, ws := range previous {
-		created, err := time.Parse(time.RFC3339, ws.CreatedAt)
-		if err == nil && !listed[ws.Name] && time.Since(created) < guestListLag {
-			result = append(result, ws)
-		}
-	}
-
-	// Oldest first - used for the cap-exceeded message.
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].CreatedAt < result[j].CreatedAt
-	})
-
-	a.guestListCacheMu.Lock()
-	a.guestListCache = result
-	a.guestListCacheAt = time.Now()
-	a.guestListCacheMu.Unlock()
-
-	return result, nil
-}
-
 // staleGuestSweepThreshold is how many sweeps (a minute apart) a workspace can
 // have a missing or unreadable guest.yaml before it's removed as a leftover from an
 // interrupted delete. A workspace genuinely mid-creation resolves within seconds.
@@ -946,13 +670,8 @@ func (a *app) clearStaleGuestMisses(name string) {
 // retries it until it succeeds. A directory that is already gone is a success,
 // so a second run, from a retry or another replica, commits nothing.
 func (a *app) deleteGuestWorkspaceFiles(ctx context.Context, name string) error {
-	defer a.invalidateWorkspacesCache()
 	defer a.forgetGuestMeta(name)
-	defer func() {
-		a.resourceCacheMu.Lock()
-		delete(a.resourceCache, name)
-		a.resourceCacheMu.Unlock()
-	}()
+	defer a.forgetResources(name)
 
 	entries, err := a.gh.listDir(ctx, name)
 	if err != nil {
@@ -968,6 +687,7 @@ func (a *app) deleteGuestWorkspaceFiles(ctx context.Context, name string) error 
 		}
 	}
 	if len(files) == 0 {
+		a.workspaces.record(name, nil)
 		return nil
 	}
 	if err := a.gh.upsertFilesAtomic(ctx, files, "chore: cleanup expired guest workspace "+name); err != nil {
@@ -975,120 +695,40 @@ func (a *app) deleteGuestWorkspaceFiles(ctx context.Context, name string) error 
 		slog.Error("guest cleanup: delete files", "workspace", name, "err", err)
 		return fmt.Errorf("guest cleanup: %s not cleaned", name)
 	}
+	a.workspaces.record(name, nil)
 	slog.Info("guest cleanup: workspace cleaned", "workspace", name)
 	return nil
 }
 
-// generateGuestResourceName returns a name that is unique across the cluster.
-// XRs (Api, Spa, Sql, etc.) are cluster-scoped in Crossplane, so names must not
-// collide between workspaces. We use "{slug}-{kind-short}" (e.g. "phantom-burrito-api").
-// IAM role names that exceed 64 chars are handled by the hash fallback in the Api
-// composition (xp-{sha256}), so slug length is not a concern here.
-// A 2-byte random hex suffix is appended only when a resource with that base name already exists.
-func generateGuestResourceName(kind, workspaceName string, existing []ghEntry) (string, error) {
-	slug := strings.TrimPrefix(workspaceName, guestPrefix)
-	kindShortNames := map[string]string{
-		"Api":           "api",
-		"Spa":           "spa",
-		"Sql":           "sql",
-		"NoSql":         "nosql",
-		"ObjectStorage": "store",
-		"Topic":         "topic",
-		"Subscription":  "sub",
-		"Wordpress":     "wordpress",
-		"WorkflowSpace": "workflow-space",
-	}
-	suffix, ok := kindShortNames[kind]
-	if !ok {
-		suffix = strings.ToLower(kind)
-	}
-	base := slug + "-" + suffix // e.g. "phantom-burrito-api"
-
-	// Check if a file with this base name is already present.
-	for _, e := range existing {
-		if e.Name == base+".yaml" {
-			// Collision - append a 2-byte random hex suffix.
-			b := make([]byte, 2)
-			if _, err := rand.Read(b); err != nil {
-				return "", err
-			}
-			return fmt.Sprintf("%s-%s", base, hex.EncodeToString(b)), nil
-		}
-	}
-	return base, nil
-}
-
-// handleMetrics serves a Prometheus text-format metrics endpoint.
-// It exposes two gauges: active guest workspace count and total resource count.
+// handleMetrics serves the Prometheus metrics page, all from memory.
 func (a *app) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	// Written before any GitHub call, so the failure counter is scraped even when GitHub refuses the token.
+	// Written before the list is needed, so it is scraped even when GitHub refuses the token.
 	_, _ = fmt.Fprintf(w, "# HELP launchpad_github_auth_failures_total GitHub API responses with status 401.\n"+
 		"# TYPE launchpad_github_auth_failures_total counter\n"+
 		"launchpad_github_auth_failures_total %d\n", a.gh.authFailures.Load())
 	a.writeGuestReady(w)
 	a.writeGuestCleanup(w)
 
-	workspaces, err := a.loadGuestWorkspaces(ctx)
+	guests, err := a.loadGuests(r.Context())
 	if err != nil {
 		slog.Error("metrics: load guest workspaces", "err", err)
-		a.metricsMu.Lock()
-		last := a.metricsLast
-		a.metricsMu.Unlock()
-		_, _ = w.Write(last)
 		return
 	}
-
-	// Count only non-expired workspaces.
-	now := time.Now()
-	var liveWorkspaces []guestWorkspaceJSON
-	for _, ws := range workspaces {
-		expiry, parseErr := time.Parse(time.RFC3339, ws.ExpiresAt)
-		if parseErr != nil || now.After(expiry) {
+	live, resources := 0, 0
+	for _, ws := range guests {
+		if time.Now().After(ws.expiresAt()) {
 			continue
 		}
-		liveWorkspaces = append(liveWorkspaces, ws)
+		live++
+		if a.bcast != nil {
+			resources += a.bcast.resourceCount(ws.Name)
+		}
 	}
-
-	counts := make([]int, len(liveWorkspaces))
-	var wg sync.WaitGroup
-	for i, ws := range liveWorkspaces {
-		wg.Add(1)
-		go func(idx int, name string) {
-			defer wg.Done()
-			entries, listErr := a.gh.listDir(ctx, name)
-			if listErr != nil {
-				slog.Warn("metrics: list workspace", "workspace", name, "err", listErr)
-				return
-			}
-			for _, e := range entries {
-				if !isInfraFile(e.Name) {
-					counts[idx]++
-				}
-			}
-		}(i, ws.Name)
-	}
-	wg.Wait()
-
-	totalResources := 0
-	for _, c := range counts {
-		totalResources += c
-	}
-
-	var body bytes.Buffer
-	fmt.Fprintf(&body, "# HELP launchpad_guest_workspace_count Number of active guest workspaces.\n")
-	fmt.Fprintf(&body, "# TYPE launchpad_guest_workspace_count gauge\n")
-	fmt.Fprintf(&body, "launchpad_guest_workspace_count %d\n", len(liveWorkspaces))
-	fmt.Fprintf(&body, "# HELP launchpad_guest_resource_count Total resources across all active guest workspaces.\n")
-	fmt.Fprintf(&body, "# TYPE launchpad_guest_resource_count gauge\n")
-	fmt.Fprintf(&body, "launchpad_guest_resource_count %d\n", totalResources)
-
-	a.metricsMu.Lock()
-	a.metricsLast = body.Bytes()
-	a.metricsMu.Unlock()
-
-	_, _ = w.Write(body.Bytes())
+	_, _ = fmt.Fprintf(w, "# HELP launchpad_guest_workspace_count Number of active guest workspaces.\n"+
+		"# TYPE launchpad_guest_workspace_count gauge\n"+
+		"launchpad_guest_workspace_count %d\n"+
+		"# HELP launchpad_guest_resource_count Total resources across all active guest workspaces.\n"+
+		"# TYPE launchpad_guest_resource_count gauge\n"+
+		"launchpad_guest_resource_count %d\n", live, resources)
 }

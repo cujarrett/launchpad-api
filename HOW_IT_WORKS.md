@@ -60,23 +60,30 @@ The SSE endpoint (`/api/status/watch`) is a special case. `EventSource` in brows
 
 ### `github.go` - GitHub Contents API client
 
-Wraps the GitHub Contents API into four operations: list a directory, read a file, upsert a file, delete a file. All calls include a `Bearer` token, `Accept: application/vnd.github+json`, and a fixed `X-GitHub-Api-Version` header.
+Reads from the GitHub Contents API: list a directory, read a file. The writes are in `write.go`. Every call goes through `apiJSON`, which adds the `Bearer` token and headers and turns a bad answer into an error that carries its status.
 
-The write operations are worth understanding. GitHub's API requires the current file's SHA to update or delete a file - without it, the PUT returns 409 conflict. `currentSHA(ctx, url)` does a GET first and extracts `sha` from the response if the file exists.
+A missing directory reads as an empty one. A missing file returns `errNotFound`.
 
-**Key symbols**: `githubClient`, `listDir`, `fileContent`, `upsertFile`, `deleteFile`, `currentSHA`, `setHeaders`
+**Key symbols**: `githubClient`, `listDir`, `fileContent`, `readFile`, `contentsURL`, `setHeaders`
 
 ### `workspaces.go` - Listing and reading
 
 Handles `GET /api/workspaces` and `GET /api/workspaces/{name}/resources`. Lists the root of the `homelab-workspaces` repo and returns top-level workspace directories, excluding hidden directories and any internal-only entries filtered by current server logic.
 
-For each workspace starting with `guest-`, it fetches `{workspace}/guest.yaml` (concurrently across workspaces, not one at a time) to extract the `createdAt` timestamp, adds `guestTTL`, and populates `expiresAt` in the response. The Angular UI uses this to show the countdown badge.
+The workspace list lives in memory (`app.workspaces`), so a page never waits for GitHub.
 
-`GET /api/workspaces` is cached in-memory for 3s (`app.wsCache`) since the SPA polls it frequently and a fresh call re-fans-out a GitHub request per guest workspace. The cache is invalidated immediately on guest workspace create/delete so those actions are never stale.
+- **Refresh:** `keepFresh` runs `refreshWorkspaces` every 20 seconds. It lists the repo root and reads each sandbox's `guest.yaml` at the same time. The expiry is `createdAt` plus `guestTTL`.
+- **After a restart:** the first request waits for the first read.
+- **When GitHub fails:** the last good list stays. A list with a failed read is never kept, because the sandbox cap trusts it.
+- **Create and delete:** they change the list at once (`record`). For a minute after, that change wins over a GitHub read that disagrees, because the read can be older than the commit. So a deleted sandbox can't come back, and a new one can't go missing.
 
-`handleListResources` walks `{workspace}/` in GitHub, then fetches every YAML file's contents concurrently and unmarshals each into an `xrManifest` struct to extract kind, name, namespace, and spec parameters. Also cached per-workspace (`app.resourceCache`, short TTL) for the same reason.
+`handleListResources` walks `{workspace}/` in GitHub, then fetches every YAML file's contents concurrently and unmarshals each into an `xrManifest` struct to extract kind, name, namespace, and spec parameters. The answer is kept in `app.resourceCache`.
 
-**Key symbols**: `workspaceJSON`, `resourceJSON`, `xrManifest`, `excludedWorkspaces()`, `fetchGuestExpiry()`, `invalidateWorkspacesCache()`
+- **A sandbox this server created:** 10 minutes, its whole life. Only launchpad-api writes those files, and a change updates the kept copy.
+- **A sandbox read from GitHub, after a restart:** 30 seconds.
+- **Every other workspace:** 5 minutes.
+
+**Key symbols**: `workspace`, `workspaceList`, `loadWorkspaces`, `refreshWorkspaces`, `readGuestMeta`, `cacheResources`, `resourceJSON`, `xrManifest`
 
 ### `write.go` - Upsert, delete, and atomic multi-file commits
 
@@ -84,9 +91,9 @@ These methods on `githubClient` use the Contents API, one file per call.
 
 - **`editFile`:** reads the file, applies a change and writes it back with the SHA it read. If someone else saved first, it reads again and reapplies.
 - **`createFile` and `upsertFile`:** both use `editFile`. `createFile` leaves an existing file alone, and the caller answers 409. `upsertFile` replaces it.
-- **`deleteFile`:** looks up the current SHA with `currentSHA`, then deletes.
+- **`deleteFile`:** uses `editFile` too, so a delete also survives someone else saving first.
 
-`upsertFilesAtomic` writes several files in a single commit via the Git Trees/Refs API instead: GET the branch ref → GET that commit's base tree → POST a new tree (files inline via `content`, no separate blob calls needed) → POST the new commit → PATCH the ref to point at it. Five sequential calls regardless of file count, but it's what lets guest resource batches (e.g. Api + Sql + NoSql in one "Create" click) land as one commit instead of N, so a partial failure can't leave the workspace half-provisioned. The five-call chain is a genuine sequential dependency in git's object model - each step needs the SHA the previous one produced - so it can't be parallelized further.
+`upsertFilesAtomic` writes several files in a single commit via the Git Trees/Refs API instead: GET the branch ref → GET that commit's base tree → POST a new tree (files inline via `content`, no separate blob calls needed) → POST the new commit → PATCH the ref to point at it. Five sequential calls regardless of file count, but it's what lets a whole demo (e.g. Api + Sql + NoSql in one "Create" click) land as one commit instead of N, so a partial failure can't leave the workspace half-provisioned. The five-call chain is a genuine sequential dependency in git's object model - each step needs the SHA the previous one produced - so it can't be parallelized further.
 
 The actual write handlers are in `workspaces.go`, `edit.go` and `guest.go` - this file is purely the mechanics of base64 payloads, SHA handling, tree/commit assembly, and commit messages.
 
@@ -155,9 +162,9 @@ Both endpoints need a cluster, so they return 503 when running locally without o
 
 Guest workspaces are created without authentication, and ten can run at once. The name is the address: `guest-quantum-pickle` serves `quantum-pickle.mattjarrett.dev` and `quantum-pickle-api.mattjarrett.dev`. A wildcard DNS record sends both to the tunnel, which hands them to Traefik's sandbox listener. That listener takes routes only from namespaces labelled `platform.local.lab/sandbox`, which `RenderNamespace` sets.
 
-The browser picks a name by combining one word from each of two lists. The API accepts only a pair from its own copy of those lists (`guestWords1`, `guestWords2`), so a visitor never chooses the text. The result looks like `guest-quantum-pickle`. If a name is already taken, the client gets a 409 and retries with a different pair. Name/capacity validation happens against `loadGuestWorkspaces` before any Git write, so a conflict is rejected fast rather than after paying for a commit.
+The browser picks a name by combining one word from each of two lists. The API accepts only a pair from its own copy of those lists (`guestWords1`, `guestWords2`), so a visitor never chooses the text. The result looks like `guest-quantum-pickle`. If a name is already taken, the client gets a 409 and retries with a different pair. Name/capacity validation happens against the list in memory before any Git write, so a conflict is rejected fast rather than after paying for a commit.
 
-`loadGuestWorkspaces` (the capacity check on creation, `/metrics`, and the cleanup loop's shared source of truth) fetches every guest workspace's `guest.yaml` concurrently and caches the result for 3s (`app.guestListCache`) - the same invalidate-on-create/delete pattern as the workspaces cache, since it's on the critical path for every single creation.
+`loadGuests` is the sandboxes from the workspace list, oldest first. The capacity check, `GET /api/guest/workspaces` and `/metrics` all read it. `/metrics` counts resources from the watched cluster status, so a scrape makes no GitHub call.
 
 `handleRecordGuestPhase` (`POST /api/guest/workspaces/{name}/phases`) persists UI stage-transition timestamps into `guest.yaml` - best-effort telemetry for the elapsed-time-per-stage display, not something the caller blocks on. It validates the request synchronously then does the actual GitHub read-modify-write in a background goroutine (`persistGuestPhase`), guarded by a per-workspace mutex (`app.guestMetaLk`) so concurrent phase writes to the same file serialize instead of racing a lost update.
 
@@ -166,8 +173,7 @@ The browser picks a name by combining one word from each of two lists. The API a
 Temporal runs guest cleanup (`cleanup.go`).
 
 - **Per sandbox:** creating a sandbox starts `SandboxCleanupWorkflow`, ID `cleanup-<workspace>`. It sleeps until `guestTTL` passes, then runs `DeleteGuestWorkspace`, which Temporal retries until it succeeds. The delete is one commit that removes every file, and a sandbox that is already gone commits nothing. The timer is durable, so a restart neither loses nor delays it.
-- **Sweep:** the `launchpad-guest-sweep` schedule runs `GuestSweepWorkflow` every minute. It starts a cleanup workflow for any sandbox without one. It removes a workspace whose `guest.yaml` stays missing for 3 sweeps (`staleGuestSweepThreshold`), as a leftover from an interrupted delete.
-- **File deletes:** each retries up to 3 times a second apart, because GitHub's Contents API can briefly 404 the SHA lookup for a file it just listed.
+- **Sweep:** the `launchpad-guest-sweep` schedule runs `GuestSweepWorkflow` every minute. It starts a cleanup workflow for any sandbox without one. It removes a workspace whose `guest.yaml` stays missing for 3 sweeps (`staleGuestSweepThreshold`), as a leftover from an interrupted delete. A failed GitHub read does not count as missing.
 
 A guest picks one of two demos.
 
@@ -176,11 +182,9 @@ A guest picks one of two demos.
 
 Each guest workspace runs one demo. The guest picks it before the sandbox exists. `POST /api/guest/workspaces` with `{"name", "kind"}` writes the namespace, `guest.yaml` and every demo resource in one `upsertFilesAtomic` commit, so the 10-minute clock starts with the build. `guest.yaml` gets phase 0 stamped at the same time. `renderGuestDemo` renders the files. See `write.go`.
 
-`POST /api/guest/workspaces/{name}/resources/batch` builds a demo into an existing empty sandbox. It serves pages loaded before the picker moved, and a second build gets a 409.
+The server picks every resource setting (`guestStoreParams`, `guestParams`) so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`), or `GUEST_WORKFLOW_IMAGE` (default `ghcr.io/cujarrett/demo-workflow:latest`) in the workflow demo, and derives the public host from the workspace name. The Spa declares `apiProxies` to its Api, and the Api names the Spa in `provides`, so the page calls its API at `/api/` through the mesh.
 
-`buildGuestParams` auto-generates all resource parameters so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`), or `GUEST_WORKFLOW_IMAGE` (default `ghcr.io/cujarrett/demo-workflow:latest`) in the workflow demo, and derives the public host from the workspace name. The Spa declares `apiProxies` to its Api, and the Api names the Spa in `provides`, so the page calls its API at `/api/` through the mesh.
-
-**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 10`, `fullGuestDemo`, `renderGuestDemo`, `guestWords1`, `guestWords2`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `buildGuestParams`, `loadGuestWorkspaces`, `persistGuestPhase`, `staleGuestSweepThreshold`
+**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 10`, `renderGuestDemo`, `guestWords1`, `guestWords2`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `demoImages`, `guestStores`, `guestStoreParams`, `loadGuests`, `persistGuestPhase`, `staleGuestSweepThreshold`
 
 ### `locations.go` - The sandbox map
 
@@ -207,9 +211,9 @@ Each guest workspace runs one demo. The guest picks it before the sandbox exists
 
 ### `watcher.go` - The eyes on the cluster
 
-Opens a Kubernetes watch stream for each platform XR kind in `watchedResources`. Each kind gets its own goroutine via `watchResource`. When the watch returns (network drop, API server restart), the goroutine restarts the watch after a short delay.
+Follows each platform XR kind in `watchedResources`, and the pods of every sandbox Api. `watchObjects` runs one client-go informer per type. The informer reconnects by itself. It remembers what it saw, so an object deleted while the connection was down is still dropped from the page.
 
-Every `ADDED`, `MODIFIED`, and `DELETED` event gets processed by `extractStatus`. This reads the XR's `status.conditions` - specifically `Synced` and `Ready` conditions - and maps them to the `ResourceStatus` payload sent to browsers.
+Every change to an XR goes through `extractStatus`. This reads the XR's `status.conditions` - specifically `Synced` and `Ready` conditions - and maps them to the `ResourceStatus` payload sent to browsers.
 
 The status also carries what the workspace list shows.
 
@@ -218,11 +222,11 @@ The status also carries what the workspace list shows.
 - **`changedAt`:** when Argo CD last applied a change from Git. `lastApplied` reads it from the resource itself, so it costs no GitHub call.
 - **`composed`:** the kinds of the parts the platform made.
 
-`watchPods` streams pod status the same way, for the startup steps.
+`extractPodStatus` does the same for pods, for the startup steps.
 
 `ResourceStatus` is published to the broadcaster.
 
-**Key symbols**: `ResourceStatus`, `watchedResources []xrResource`, `startWatcher`, `watchResource`, `extractStatus`, `lastApplied`, `watchPods`
+**Key symbols**: `ResourceStatus`, `watchedResources []xrResource`, `startWatcher`, `watchObjects`, `extractStatus`, `extractPodStatus`, `lastApplied`
 
 ### `broadcaster.go` - The message bus
 
