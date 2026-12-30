@@ -54,7 +54,7 @@ The SSE endpoint (`/api/status/watch`) is a special case. `EventSource` in brows
 
 `requireContributor(w, r)` is called at the top of every write handler. It reads roles from request context (attached by the middleware) and returns `false` + writes 403 if the `Contributor` app role is missing.
 
-`ENTRA_AUTH_DISABLED=true` skips all validation - but the middleware explicitly refuses to start if `PORT=443` is set, making the dev shortcut impossible to accidentally deploy.
+`ENTRA_AUTH_DISABLED=true` skips all validation - but the API refuses to start that way inside a cluster. It listens on `localhost` only, and refuses writes from other web pages.
 
 **Key symbols**: `authMiddleware`, `newAuthMiddleware(ctx)`, `requireAuth(next)`, `requireContributor(w, r)`, `rolesKey contextKey`
 

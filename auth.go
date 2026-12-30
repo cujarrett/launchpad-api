@@ -59,6 +59,25 @@ func newAuthMiddleware(ctx context.Context) (*authMiddleware, error) {
 	}, nil
 }
 
+// listen is the address to serve on, and the handler to serve.
+// With sign-in off, every caller can write to the live repo. So only this machine may
+// connect, and only by the name localhost. A web page can point its own name at this machine,
+// which would make its writes look same-origin.
+func (a *authMiddleware) listen(port string, h http.Handler) (string, http.Handler) {
+	if a.disabled {
+		addr := "localhost:" + port
+		sameOrigin := http.NewCrossOriginProtection().Handler(h)
+		return addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Host != addr {
+				http.Error(w, "sign-in is off, so use "+addr, http.StatusForbidden)
+				return
+			}
+			sameOrigin.ServeHTTP(w, r)
+		})
+	}
+	return ":" + port, h
+}
+
 // requireAuth wraps a handler with JWT validation.
 //
 // Read-only policy: GET requests and SSE are publicly accessible - no token

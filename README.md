@@ -61,7 +61,7 @@ Each sandbox has limits too. The numbers are constants in `guest.go`. Traefik ra
 
 A sandbox name is one word from each of two lists in `guest.go`. The Launchpad UI holds the same lists, so a new word goes in both.
 
-`ENTRA_AUTH_DISABLED=true` bypasses JWT validation for local dev - refused inside a cluster.
+`ENTRA_AUTH_DISABLED=true` bypasses JWT validation for local dev - refused inside a cluster. The API then listens on `localhost` only, and refuses writes from other web pages.
 
 ## Local dev
 

@@ -218,9 +218,10 @@ func main() {
 	mux.HandleFunc("GET /api/guest/workspaces/{name}/cleanup", a.handleGuestCleanup)
 	mux.Handle("/", auth.requireAuth(api))
 
+	addr, handler := auth.listen(port, mux)
 	srv := &http.Server{
-		Addr:         ":" + port,
-		Handler:      requestLogger(mux),
+		Addr:         addr,
+		Handler:      requestLogger(handler),
 		BaseContext:  func(_ net.Listener) context.Context { return ctx },
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 0, // SSE requires no write timeout

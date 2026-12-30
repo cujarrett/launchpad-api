@@ -533,6 +533,34 @@ func TestDeleteResource_RefusesInfraFiles(t *testing.T) {
 	}
 }
 
+func TestAuthDisabled_OnlyServesThisMachine(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {})
+	addr, h := (&authMiddleware{disabled: true}).listen("8080", ok)
+	if addr != "localhost:8080" {
+		t.Errorf("sign-in off listens on %q", addr)
+	}
+	for _, tt := range []struct {
+		host, site string
+		want       int
+	}{
+		{"localhost:8080", "same-origin", http.StatusOK},
+		{"localhost:8080", "cross-site", http.StatusForbidden},
+		{"evil.example:8080", "same-origin", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/workspaces", nil)
+		req.Host = tt.host
+		req.Header.Set("Sec-Fetch-Site", tt.site)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tt.want {
+			t.Errorf("%s write to %s = %d, want %d", tt.site, tt.host, rec.Code, tt.want)
+		}
+	}
+	if addr, _ := (&authMiddleware{}).listen("8080", ok); addr != ":8080" {
+		t.Errorf("sign-in on listens on %q", addr)
+	}
+}
+
 func TestAuthDisabled_IsRefusedInACluster(t *testing.T) {
 	t.Setenv("ENTRA_AUTH_DISABLED", "true")
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
