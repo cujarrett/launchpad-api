@@ -192,8 +192,7 @@ func main() {
 	}
 	a.auth = auth
 
-	go startWatcher(ctx, b, dynClient)
-	go startPodWatcher(ctx, b, dynClient)
+	startWatcher(ctx, b, dynClient)
 	tc, err := a.startCleanupWorker(ctx)
 	if err != nil {
 		slog.Error("temporal cleanup init failed", "err", err)

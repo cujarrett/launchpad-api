@@ -11,10 +11,12 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -82,100 +84,75 @@ func pluralForKind(kind string) (string, bool) {
 const xrGroup = "platform.local.lab"
 const xrVersion = "v1alpha1"
 
-// startWatcher opens a K8s watch for every platform XR kind and publishes
-// status events to the broadcaster for fan-out to SSE clients.
+// startWatcher follows every platform XR and every sandbox's Api pods, and publishes
+// their status for fan-out to SSE clients.
 func startWatcher(ctx context.Context, b *broadcaster, client dynamic.Interface) {
 	if client == nil {
 		slog.Warn("watcher disabled: no K8s client")
 		return
 	}
 	for _, res := range watchedResources {
-		go watchResource(ctx, client, b, res)
+		gvr := schema.GroupVersionResource{Group: xrGroup, Version: xrVersion, Resource: res.plural}
+		watchObjects(ctx, client, gvr, "",
+			func(obj *unstructured.Unstructured) {
+				if s := extractStatus(obj, res.kind); s != nil {
+					b.publish(*s)
+				}
+			},
+			func(obj *unstructured.Unstructured) {
+				if s := extractStatus(obj, res.kind); s != nil {
+					b.evict(s.Workspace, s.Kind, s.Name)
+				}
+			})
 	}
+
+	watchObjects(ctx, client, schema.GroupVersionResource{Version: "v1", Resource: "pods"}, "app=api",
+		func(obj *unstructured.Unstructured) {
+			if s := extractPodStatus(obj); s != nil {
+				b.publish(*s)
+			}
+		},
+		func(obj *unstructured.Unstructured) {
+			if s := extractPodStatus(obj); s != nil {
+				b.publish(ResourceStatus{Workspace: s.Workspace, Kind: s.Kind, Name: s.Name, Deleted: true})
+				b.evict(s.Workspace, s.Kind, s.Name)
+			}
+		})
 }
 
-func watchResource(ctx context.Context, client dynamic.Interface, b *broadcaster, res xrResource) {
-	gvr := schema.GroupVersionResource{Group: xrGroup, Version: xrVersion, Resource: res.plural}
+// watchObjects calls changed or deleted for each object of one type, until ctx ends.
+// The informer reconnects by itself. It remembers what it saw, so an object deleted
+// while the connection was down still gets its deleted call.
+func watchObjects(ctx context.Context, client dynamic.Interface, gvr schema.GroupVersionResource, labels string, changed, deleted func(*unstructured.Unstructured)) {
+	objects := client.Resource(gvr)
+	_, informer := cache.NewInformerWithOptions(cache.InformerOptions{
+		ListerWatcher: cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
+			ListWithContextFunc: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+				o.LabelSelector = labels
+				return objects.List(ctx, o)
+			},
+			WatchFuncWithContext: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
+				o.LabelSelector = labels
+				return objects.Watch(ctx, o)
+			},
+		}, client),
+		ObjectType: &unstructured.Unstructured{},
+		Handler: cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(obj any) { onObject(obj, changed) },
+			UpdateFunc: func(_, obj any) { onObject(obj, changed) },
+			DeleteFunc: func(obj any) { onObject(obj, deleted) },
+		},
+	})
+	go informer.RunWithContext(ctx)
+}
 
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-
-		// List existing resources to seed the broadcaster cache with current state.
-		// This ensures Ready resources are visible immediately after a server restart.
-		list, err := client.Resource(gvr).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			slog.Error("list for watch", "resource", res.plural, "err", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(10 * time.Second):
-				continue
-			}
-		}
-		for i := range list.Items {
-			if s := extractStatus(&list.Items[i], res.kind); s != nil {
-				b.publish(*s)
-			}
-		}
-
-		// Watch from the resource version returned by the list so we don't miss events.
-		watcher, err := client.Resource(gvr).Watch(ctx, metav1.ListOptions{
-			ResourceVersion: list.GetResourceVersion(),
-		})
-		if err != nil {
-			slog.Error("watch start", "resource", res.plural, "err", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(10 * time.Second):
-				continue
-			}
-		}
-
-		slog.Info("watching", "resource", res.plural, "resourceVersion", list.GetResourceVersion())
-
-	watchLoop:
-		for {
-			select {
-			case <-ctx.Done():
-				watcher.Stop()
-				return
-			case event, ok := <-watcher.ResultChan():
-				if !ok {
-					slog.Warn("watch channel closed, restarting", "resource", res.plural)
-					watcher.Stop()
-					break watchLoop
-				}
-				if event.Type == watch.Error {
-					continue
-				}
-				obj, ok := event.Object.(*unstructured.Unstructured)
-				if !ok {
-					continue
-				}
-				if event.Type == watch.Deleted {
-					s := extractStatus(obj, res.kind)
-					if s != nil {
-						b.evict(s.Workspace, s.Kind, s.Name)
-					}
-					continue
-				}
-				s := extractStatus(obj, res.kind)
-				if s == nil {
-					continue
-				}
-				b.publish(*s)
-			}
-		}
-
-		// Brief pause before restarting the list-watch cycle.
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-		}
+func onObject(obj any, handle func(*unstructured.Unstructured)) {
+	// A delete found on reconnect arrives wrapped around the last version seen.
+	if gone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = gone.Obj
+	}
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		handle(u)
 	}
 }
 
@@ -312,95 +289,6 @@ func composedKinds(obj *unstructured.Unstructured) []string {
 		kinds = append(kinds, k)
 	}
 	return kinds
-}
-
-// startPodWatcher watches pods across all guest-* namespaces and broadcasts
-// init container binding status so the SPA can show real wait events.
-func startPodWatcher(ctx context.Context, b *broadcaster, client dynamic.Interface) {
-	if client == nil {
-		return
-	}
-	go watchPods(ctx, client, b)
-}
-
-func watchPods(ctx context.Context, client dynamic.Interface, b *broadcaster) {
-	podGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
-
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-
-		list, err := client.Resource(podGVR).Namespace("").List(ctx, metav1.ListOptions{})
-		if err != nil {
-			slog.Error("pod list for watch", "err", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(10 * time.Second):
-				continue
-			}
-		}
-		for i := range list.Items {
-			if s := extractPodStatus(&list.Items[i]); s != nil {
-				b.publish(*s)
-			}
-		}
-
-		watcher, err := client.Resource(podGVR).Namespace("").Watch(ctx, metav1.ListOptions{
-			ResourceVersion: list.GetResourceVersion(),
-		})
-		if err != nil {
-			slog.Error("pod watch start", "err", err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(10 * time.Second):
-				continue
-			}
-		}
-
-		slog.Info("watching pods")
-
-	podWatchLoop:
-		for {
-			select {
-			case <-ctx.Done():
-				watcher.Stop()
-				return
-			case event, ok := <-watcher.ResultChan():
-				if !ok {
-					slog.Warn("pod watch channel closed, restarting")
-					watcher.Stop()
-					break podWatchLoop
-				}
-				if event.Type == watch.Error {
-					continue
-				}
-				obj, ok := event.Object.(*unstructured.Unstructured)
-				if !ok {
-					continue
-				}
-				if event.Type == watch.Deleted {
-					ns := obj.GetNamespace()
-					if strings.HasPrefix(ns, "guest-") {
-						b.publish(ResourceStatus{Workspace: ns, Kind: "Pod", Name: obj.GetName(), Deleted: true})
-						b.evict(ns, "Pod", obj.GetName())
-					}
-					continue
-				}
-				if s := extractPodStatus(obj); s != nil {
-					b.publish(*s)
-				}
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-		}
-	}
 }
 
 func extractPodStatus(obj *unstructured.Unstructured) *ResourceStatus {
