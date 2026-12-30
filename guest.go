@@ -20,7 +20,7 @@ import (
 const (
 	guestPrefix   = "guest-"
 	guestTTL      = 10 * time.Minute
-	guestMaxCount = 10
+	guestMaxCount = 12
 	// A normal run records phases 0-4 and done, plus a reset per retry.
 	guestMaxPhaseWrites = 20
 	// Three copy counts and four store switches. Ten covers trying each and putting most back.

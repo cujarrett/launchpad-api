@@ -184,7 +184,7 @@ Each guest workspace runs one demo. The guest picks it before the sandbox exists
 
 The server picks every resource setting (`guestStoreParams`, `guestParams`) so guests don't fill out forms. For Spa, it uses `GUEST_SPA_IMAGE` (default `ghcr.io/cujarrett/demo-spa:latest`). For Api, it uses `GUEST_IMAGE` (default `ghcr.io/cujarrett/demo-api:latest`), or `GUEST_WORKFLOW_IMAGE` (default `ghcr.io/cujarrett/demo-workflow:latest`) in the workflow demo, and derives the public host from the workspace name. The Spa declares `apiProxies` to its Api, and the Api names the Spa in `provides`, so the page calls its API at `/api/` through the mesh.
 
-**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 10`, `renderGuestDemo`, `guestWords1`, `guestWords2`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `demoImages`, `guestStores`, `guestStoreParams`, `loadGuests`, `persistGuestPhase`, `staleGuestSweepThreshold`
+**Key symbols**: `guestTTL = 10 * time.Minute`, `guestMaxCount = 12`, `renderGuestDemo`, `guestWords1`, `guestWords2`, `SandboxCleanupWorkflow`, `GuestSweepWorkflow`, `demoImages`, `guestStores`, `guestStoreParams`, `loadGuests`, `persistGuestPhase`, `staleGuestSweepThreshold`
 
 ### `locations.go` - The sandbox map
 

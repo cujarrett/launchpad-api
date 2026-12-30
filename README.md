@@ -38,7 +38,7 @@ Stdlib only - no web framework.
 
 Unauthenticated users get a sandbox - a 10-minute real workload against the real cluster. The API:
 
-1. Checks that fewer than 10 sandboxes are running, which bounds AWS resource creation
+1. Checks that fewer than 12 sandboxes are running, which bounds AWS resource creation
 2. Takes a two-word name (`cosmic-anvil`), which becomes the address: `cosmic-anvil.mattjarrett.dev` and `cosmic-anvil-api.mattjarrett.dev`
 3. Commits `namespace.yaml` + XR YAML for each selected resource to GitHub
 4. Returns `{ name, expiresAt }` - the browser polls status over SSE
@@ -49,7 +49,7 @@ Guest resources share one SPIRE trust anchor and the same cluster but get isolat
 
 ## Auth
 
-Contributor endpoints require a valid JWT from Azure Entra ID, validated against the JWKS endpoint. Guest endpoints are unauthenticated but capped: 10 active sandboxes, one demo each.
+Contributor endpoints require a valid JWT from Azure Entra ID, validated against the JWKS endpoint. Guest endpoints are unauthenticated but capped: 12 active sandboxes, one demo each.
 
 Each sandbox has limits too. The numbers are constants in `guest.go`. Traefik rate-limits requests per visitor before they reach the API.
 
