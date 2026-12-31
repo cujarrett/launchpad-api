@@ -377,12 +377,12 @@ func TestExtractStatus_ComposedKinds(t *testing.T) {
 		"spec": map[string]any{"crossplane": map[string]any{"resourceRefs": []any{
 			map[string]any{"kind": "Deployment", "apiVersion": "apps/v1"},
 			map[string]any{"kind": "Role", "apiVersion": "iam.aws.m.upbound.io/v1beta1"},
-			map[string]any{"kind": "RoleAssignment", "apiVersion": "app.azuread.m.upbound.io/v1beta1"},
+			map[string]any{"kind": "EntraApp", "apiVersion": "entra.local.lab/v1alpha1"},
 		}}},
 	}}
 	got := strings.Join(extractStatus(obj, "Api").Composed, ",")
-	if got != "Deployment,AWS Role,Entra RoleAssignment" {
-		t.Fatalf("got %s, want Deployment,AWS Role,Entra RoleAssignment", got)
+	if got != "Deployment,AWS Role,EntraApp" {
+		t.Fatalf("got %s, want Deployment,AWS Role,EntraApp", got)
 	}
 }
 

@@ -280,11 +280,8 @@ func composedKinds(obj *unstructured.Unstructured) []string {
 			continue
 		}
 		apiVersion, _ := m["apiVersion"].(string)
-		switch {
-		case strings.Contains(apiVersion, ".aws."):
+		if strings.Contains(apiVersion, ".aws.") {
 			k = "AWS " + k
-		case strings.Contains(apiVersion, ".azuread."):
-			k = "Entra " + k
 		}
 		kinds = append(kinds, k)
 	}
