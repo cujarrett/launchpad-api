@@ -88,7 +88,7 @@ type xrManifest struct {
 
 const (
 	// workspacesRefresh is how soon a commit made outside launchpad-api shows up.
-	workspacesRefresh = 20 * time.Second
+	workspacesRefresh = time.Minute
 	// workspacesLag is how long this server's own create or delete wins over a GitHub
 	// read that disagrees. The read can be from before the commit, or GitHub can lag it.
 	workspacesLag = time.Minute
@@ -328,7 +328,7 @@ func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 	}
 	a.resourceCacheMu.Unlock()
 
-	// A sandbox nobody made has no files.
+	// A workspace nobody made has no files.
 	known, err := a.workspaceExists(r.Context(), name)
 	if err != nil {
 		slog.Error("list resources: check workspace", "workspace", name, "err", err)
@@ -403,13 +403,8 @@ func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resources)
 }
 
-// workspaceExists reports false for a sandbox name that isn't running.
-// The list is in memory, so a made-up sandbox name costs no GitHub call.
-// Other names go to GitHub. Traefik's per-visitor rate limit bounds those.
+// workspaceExists reads the list in memory, so a made-up name costs no GitHub call.
 func (a *app) workspaceExists(ctx context.Context, name string) (bool, error) {
-	if !strings.HasPrefix(name, guestPrefix) {
-		return true, nil
-	}
 	items, err := a.loadWorkspaces(ctx)
 	if err != nil {
 		return false, err

@@ -72,7 +72,7 @@ Handles `GET /api/workspaces` and `GET /api/workspaces/{name}/resources`. Lists 
 
 The workspace list lives in memory (`app.workspaces`), so a page never waits for GitHub.
 
-- **Refresh:** `keepFresh` runs `refreshWorkspaces` every 20 seconds. It lists the repo root and reads each sandbox's `guest.yaml` at the same time. The expiry is `createdAt` plus `guestTTL`.
+- **Refresh:** `keepFresh` runs `refreshWorkspaces` every minute. It lists the repo root and reads each sandbox's `guest.yaml` at the same time. The expiry is `createdAt` plus `guestTTL`.
 - **After a restart:** the first request waits for the first read.
 - **When GitHub fails:** the last good list stays. A list with a failed read is never kept, because the sandbox cap trusts it.
 - **Create and delete:** they change the list at once (`record`). For a minute after, that change wins over a GitHub read that disagrees, because the read can be older than the commit. So a deleted sandbox can't come back, and a new one can't go missing.

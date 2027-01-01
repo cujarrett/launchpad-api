@@ -53,7 +53,7 @@ All application code lives in the repo root, with no subdirectories.
 
 The API is a thin stateless layer between the Launchpad SPA, GitHub, and Kubernetes.
 
-- **Read path**: the workspace list is refreshed from GitHub every 20 seconds and served from memory. Resource files are read from GitHub and kept for a while.
+- **Read path**: the workspace list is refreshed from GitHub every minute and served from memory. Resource files are read from GitHub and kept for a while.
 - **Write path**: POST renders a new YAML file, PATCH edits lines in the existing one, and DELETE removes it. Each is one commit to `homelab-workspaces` via the GitHub Contents API. ArgoCD picks up the commit and reconciles the cluster.
 - **Status stream**: Kubernetes informers fan out resource status events to connected SSE clients via the broadcaster. GET requests are unauthenticated (read-only); write endpoints require the `Contributor` Entra app role.
 - **Auth**: JWT tokens are issued by Azure Entra ID. The middleware validates RS256 signature (JWKS from `login.microsoftonline.com`), issuer, audience (`ENTRA_API_CLIENT_ID`), and `access_as_user` scope, then extracts app roles into request context.
