@@ -85,12 +85,12 @@ The workspace list lives in memory (`app.workspaces`), so a page never waits for
 
 **Key symbols**: `workspace`, `workspaceList`, `loadWorkspaces`, `refreshWorkspaces`, `readGuestMeta`, `cacheResources`, `resourceJSON`, `xrManifest`
 
-### `write.go` - Upsert, delete, and atomic multi-file commits
+### `write.go` - Edit, delete, and atomic multi-file commits
 
 These methods on `githubClient` use the Contents API, one file per call.
 
 - **`editFile`:** reads the file, applies a change and writes it back with the SHA it read. If someone else saved first, it reads again and reapplies.
-- **`createFile` and `upsertFile`:** both use `editFile`. `createFile` leaves an existing file alone, and the caller answers 409. `upsertFile` replaces it.
+- **`createFile`:** uses `editFile`, leaves an existing file alone, and the caller answers 409.
 - **`deleteFile`:** uses `editFile` too, so a delete also survives someone else saving first.
 
 `upsertFilesAtomic` writes several files in a single commit via the Git Trees/Refs API instead: GET the branch ref → GET that commit's base tree → POST a new tree (files inline via `content`, no separate blob calls needed) → POST the new commit → PATCH the ref to point at it. Five sequential calls regardless of file count, but it's what lets a whole demo (e.g. Api + Sql + NoSql in one "Create" click) land as one commit instead of N, so a partial failure can't leave the workspace half-provisioned. The five-call chain is a genuine sequential dependency in git's object model - each step needs the SHA the previous one produced - so it can't be parallelized further.
@@ -160,13 +160,13 @@ Both endpoints need a cluster, so they return 503 when running locally without o
 
 ### `guest.go` - The sandbox
 
-Guest workspaces are created without authentication, and ten can run at once. The name is the address: `guest-quantum-pickle` serves `quantum-pickle.mattjarrett.dev` and `quantum-pickle-api.mattjarrett.dev`. A wildcard DNS record sends both to the tunnel, which hands them to Traefik's sandbox listener. That listener takes routes only from namespaces labelled `platform.local.lab/sandbox`, which `RenderNamespace` sets.
+Guest workspaces are created without authentication, and twelve can run at once. The name is the address: `guest-quantum-pickle` serves `quantum-pickle.mattjarrett.dev` and `quantum-pickle-api.mattjarrett.dev`. A wildcard DNS record sends both to the tunnel, which hands them to Traefik's sandbox listener. That listener takes routes only from namespaces labelled `platform.local.lab/sandbox`, which `RenderNamespace` sets.
 
 The browser picks a name by combining one word from each of two lists. The API accepts only a pair from its own copy of those lists (`guestWords1`, `guestWords2`), so a visitor never chooses the text. The result looks like `guest-quantum-pickle`. If a name is already taken, the client gets a 409 and retries with a different pair. Name/capacity validation happens against the list in memory before any Git write, so a conflict is rejected fast rather than after paying for a commit.
 
 `loadGuests` is the sandboxes from the workspace list, oldest first. The capacity check, `GET /api/guest/workspaces` and `/metrics` all read it. `/metrics` counts resources from the watched cluster status, so a scrape makes no GitHub call.
 
-`handleRecordGuestPhase` (`POST /api/guest/workspaces/{name}/phases`) persists UI stage-transition timestamps into `guest.yaml` - best-effort telemetry for the elapsed-time-per-stage display, not something the caller blocks on. It validates the request synchronously then does the actual GitHub read-modify-write in a background goroutine (`persistGuestPhase`), guarded by a per-workspace mutex (`app.guestMetaLk`) so concurrent phase writes to the same file serialize instead of racing a lost update.
+`handleRecordGuestPhase` (`POST /api/guest/workspaces/{name}/phases`) persists UI stage-transition timestamps into `guest.yaml` - best-effort telemetry for the elapsed-time-per-stage display, not something the caller blocks on. It validates the request synchronously then does the actual GitHub read-modify-write in a background goroutine (`persistGuestPhase`). It goes through `editFile`, so phase writes take turns, and a deleted sandbox is never written back. Each attempt counts toward the sandbox's limit before it reads GitHub.
 
 `guestReadyAt` is when a sandbox went live: the latest `readyAt` among its resources, read from the cluster. `doneAt` and `buildSeconds` use it, so the build time is right even when nobody had the page open.
 

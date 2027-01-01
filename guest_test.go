@@ -570,7 +570,7 @@ func TestGuestPatch_SameConnectionsIsNotACommit(t *testing.T) {
 	repo.addGuest("guest-cosmic-taco")
 	a := newGuestApp(repo)
 
-	for range 20 {
+	for range guestMaxPatchWrites {
 		if rec := patchGuest(a, "guest-cosmic-taco", "cosmic-taco-api", `{"withSql":false,"withCache":false}`); rec.Code != http.StatusNoContent {
 			t.Fatalf("status = %d, want 204", rec.Code)
 		}

@@ -17,11 +17,6 @@ var (
 	errExists   = errors.New("file already exists")
 )
 
-// upsertFile writes a file whether or not it is already there.
-func (c *githubClient) upsertFile(ctx context.Context, path, message, content string) error {
-	return c.editFile(ctx, path, message, func([]byte) ([]byte, error) { return []byte(content), nil })
-}
-
 // createFile writes a new file, or returns errExists and changes nothing.
 func (c *githubClient) createFile(ctx context.Context, path, message, content string) error {
 	return c.editFile(ctx, path, message, func(old []byte) ([]byte, error) {

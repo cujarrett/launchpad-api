@@ -320,14 +320,6 @@ func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.resourceCacheMu.Lock()
-	if entry, ok := a.resourceCache[name]; ok && time.Now().Before(entry.expires) {
-		a.resourceCacheMu.Unlock()
-		writeJSON(w, entry.resources)
-		return
-	}
-	a.resourceCacheMu.Unlock()
-
 	// A workspace nobody made has no files.
 	known, err := a.workspaceExists(r.Context(), name)
 	if err != nil {
@@ -339,6 +331,19 @@ func (a *app) handleListResources(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []resourceJSON{})
 		return
 	}
+
+	// One caller reads GitHub while the rest wait for its answer.
+	lk, _ := a.resourceLoads.LoadOrStore(name, &sync.Mutex{})
+	lk.(*sync.Mutex).Lock()
+	defer lk.(*sync.Mutex).Unlock()
+
+	a.resourceCacheMu.Lock()
+	if entry, ok := a.resourceCache[name]; ok && time.Now().Before(entry.expires) {
+		a.resourceCacheMu.Unlock()
+		writeJSON(w, entry.resources)
+		return
+	}
+	a.resourceCacheMu.Unlock()
 
 	entries, err := a.gh.listDir(r.Context(), name)
 	if err != nil {

@@ -56,8 +56,8 @@ Each sandbox has limits too. The numbers are constants in `guest.go`. Traefik ra
 | Limit | Value |
 |---|---|
 | Copies of a sandbox's API | 3 |
-| Changes to a running sandbox | 10 commits |
-| Phase records per sandbox | 20 commits |
+| Changes to a running sandbox | 10 tries |
+| Phase records per sandbox | 20 tries |
 
 A sandbox name is one word from each of two lists in `guest.go`. The Launchpad UI holds the same lists, so a new word goes in both.
 

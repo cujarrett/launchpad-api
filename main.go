@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -29,12 +30,12 @@ type app struct {
 
 	resourceCacheMu sync.Mutex
 	resourceCache   map[string]resourceCacheEntry
+	resourceLoads   sync.Map // workspace name to *sync.Mutex
 
 	staleGuestMu     sync.Mutex
 	staleGuestMisses map[string]int
 
 	guestMetaMu      sync.Mutex
-	guestMetaLk      map[string]*sync.Mutex
 	guestPhaseWrites map[string]int
 	guestPatchWrites map[string]int
 
@@ -64,28 +65,10 @@ type app struct {
 	demoImages demoImages
 }
 
-// lockGuestMeta returns a per-workspace mutex so concurrent phase updates to
-// the same guest.yaml serialize instead of racing a read-modify-write.
-func (a *app) lockGuestMeta(name string) *sync.Mutex {
-	a.guestMetaMu.Lock()
-	defer a.guestMetaMu.Unlock()
-	if a.guestMetaLk == nil {
-		a.guestMetaLk = map[string]*sync.Mutex{}
-	}
-	lk, ok := a.guestMetaLk[name]
-	if !ok {
-		lk = &sync.Mutex{}
-		a.guestMetaLk[name] = lk
-	}
-	return lk
-}
-
-// forgetGuestMeta drops a deleted workspace's lock entry so guestMetaLk
-// doesn't grow unbounded over the server's lifetime.
+// forgetGuestMeta drops a deleted workspace's counts, so a reused name starts fresh.
 func (a *app) forgetGuestMeta(name string) {
 	a.guestMetaMu.Lock()
 	defer a.guestMetaMu.Unlock()
-	delete(a.guestMetaLk, name)
 	delete(a.guestPhaseWrites, name)
 	delete(a.guestPatchWrites, name)
 }
@@ -293,7 +276,8 @@ func (a *app) handleCreateResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenant := r.PathValue("name")
-	if !validWorkspaceName.MatchString(tenant) {
+	// Cleanup owns guest- workspaces and deletes every file in them.
+	if !validWorkspaceName.MatchString(tenant) || strings.HasPrefix(tenant, guestPrefix) {
 		http.Error(w, "invalid workspace name", http.StatusBadRequest)
 		return
 	}

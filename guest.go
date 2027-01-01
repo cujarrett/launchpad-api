@@ -390,20 +390,9 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resourcePath := fmt.Sprintf("%s/%s.yaml", workspaceName, resourceName)
-	current, err := a.gh.fileContent(ctx, resourcePath)
-	if errors.Is(err, errNotFound) {
-		http.NotFound(w, r)
-		return
-	}
-	if err != nil {
-		slog.Error("patch guest resource: read", "path", resourcePath, "err", err)
-		http.Error(w, "upstream error", http.StatusBadGateway)
-		return
-	}
-	// Re-rendering would swap the demo-workflow image for demo-api.
-	if res := parseXR(current); res == nil || res.Spec["workflowSpaceRef"] != nil {
-		http.Error(w, "the workflow demo's API can't be changed", http.StatusConflict)
+	// Counted before the read, because reads spend GitHub's hourly limit too.
+	if !a.takeGuestPatchWrite(workspaceName) {
+		http.Error(w, "this sandbox has used all its changes", http.StatusTooManyRequests)
 		return
 	}
 
@@ -416,22 +405,30 @@ func (a *app) handlePatchGuestResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Saving the settings the Api already has changes nothing, so it costs no commit.
-	if rendered == string(current) {
-		a.updateCachedResource(workspaceName, rendered)
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if !a.takeGuestPatchWrite(workspaceName) {
-		http.Error(w, "this sandbox has used all its changes", http.StatusTooManyRequests)
-		return
-	}
-
+	resourcePath := fmt.Sprintf("%s/%s.yaml", workspaceName, resourceName)
 	commitMsg := fmt.Sprintf("feat: change guest API %s/%s", workspaceName, resourceName)
-	if err := a.gh.upsertFile(ctx, resourcePath, commitMsg, rendered); err != nil {
+	err = a.gh.editFile(ctx, resourcePath, commitMsg, func(current []byte) ([]byte, error) {
+		if current == nil {
+			return nil, errNotFound
+		}
+		// Re-rendering would swap the demo-workflow image for demo-api.
+		if res := parseXR(current); res == nil || res.Spec["workflowSpaceRef"] != nil {
+			return nil, editError("the workflow demo's API can't be changed")
+		}
+		return []byte(rendered), nil
+	})
+	var refused editError
+	switch {
+	case errors.As(err, &refused):
+		http.Error(w, refused.Error(), http.StatusConflict)
+		return
+	case errors.Is(err, errNotFound):
+		http.NotFound(w, r)
+		return
+	case err != nil:
 		// The commit can land even when the answer is lost, so the next read asks GitHub.
 		a.forgetResources(workspaceName)
-		slog.Error("patch guest resource: upsert", "workspace", workspaceName, "name", resourceName, "err", err)
+		slog.Error("patch guest resource", "workspace", workspaceName, "name", resourceName, "err", err)
 		http.Error(w, "failed to update resource", http.StatusInternalServerError)
 		return
 	}
@@ -493,7 +490,6 @@ func (a *app) handleRecordGuestPhase(w http.ResponseWriter, r *http.Request) {
 
 	// Phase times are best-effort telemetry (elapsed-time-per-stage display),
 	// not something the UI needs to block on, so persist in the background.
-	// A per-workspace lock keeps concurrent phase writes from racing.
 	select {
 	case a.guestPhaseSem <- struct{}{}:
 	default:
@@ -509,73 +505,62 @@ func (a *app) handleRecordGuestPhase(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) persistGuestPhase(ctx context.Context, workspaceName, phase string, done, reset bool) {
-	lk := a.lockGuestMeta(workspaceName)
-	lk.Lock()
-	defer lk.Unlock()
-
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	metaPath := workspaceName + "/guest.yaml"
-	content, err := a.gh.fileContent(ctx, metaPath)
-	if err != nil {
-		slog.Warn("record guest phase: workspace not found", "workspace", workspaceName, "err", err)
-		// Callers pick the name, so drop its lock rather than keep one per guess.
-		a.forgetGuestMeta(workspaceName)
-		return
-	}
-
-	raw, err := parseGuestMeta(content)
-	if err != nil {
-		slog.Warn("record guest phase: parse metadata", "workspace", workspaceName, "err", err)
-		return
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	// A commit that produced no resources didn't start the run the user is
-	// watching. Phase times are write-once, so a failed attempt would otherwise
-	// pin the clock to itself and the retry would inherit its start time.
-	changed := false
-	if reset {
-		changed = len(raw.PhaseTimes) > 0 || raw.DoneAt != ""
-		raw.PhaseTimes = nil
-		raw.DoneAt = ""
-	} else if done {
-		if raw.DoneAt == "" {
-			raw.DoneAt = cmp.Or(a.guestReadyAt(workspaceName, raw.CreatedAt), now)
-			changed = true
-		}
-	} else if phase != "" {
-		if raw.PhaseTimes == nil {
-			raw.PhaseTimes = make(map[string]string)
-		}
-		if _, exists := raw.PhaseTimes[phase]; !exists {
-			raw.PhaseTimes[phase] = now
-			changed = true
-		}
-	}
-	if !changed {
-		return
-	}
+	// Counted before the read, because reads spend GitHub's hourly limit too.
 	if !a.takeGuestPhaseWrite(workspaceName) {
 		slog.Warn("record guest phase: write limit reached", "workspace", workspaceName)
 		return
 	}
 
-	updated, err := yaml.Marshal(raw)
-	if err != nil {
-		slog.Warn("record guest phase: serialize metadata", "workspace", workspaceName, "err", err)
-		return
-	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
 	msg := "chore: record phase " + phase + " for " + workspaceName
 	if reset {
 		msg = "chore: reset phase times for " + workspaceName
 	}
-	if err := a.gh.upsertFile(ctx, metaPath, msg, string(updated)); err != nil {
-		slog.Warn("record guest phase: upsert", "workspace", workspaceName, "phase", phase, "err", err)
+	var raw guestMeta
+	var changed bool
+	err := a.gh.editFile(ctx, workspaceName+"/guest.yaml", msg, func(content []byte) ([]byte, error) {
+		if content == nil {
+			return nil, errNotFound
+		}
+		var err error
+		if raw, err = parseGuestMeta(content); err != nil {
+			return nil, err
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		// A commit that produced no resources didn't start the run the user is
+		// watching. Phase times are write-once, so a failed attempt would otherwise
+		// pin the clock to itself and the retry would inherit its start time.
+		changed = false
+		if reset {
+			changed = len(raw.PhaseTimes) > 0 || raw.DoneAt != ""
+			raw.PhaseTimes = nil
+			raw.DoneAt = ""
+		} else if done {
+			if raw.DoneAt == "" {
+				raw.DoneAt = cmp.Or(a.guestReadyAt(workspaceName, raw.CreatedAt), now)
+				changed = true
+			}
+		} else if phase != "" {
+			if raw.PhaseTimes == nil {
+				raw.PhaseTimes = make(map[string]string)
+			}
+			if _, exists := raw.PhaseTimes[phase]; !exists {
+				raw.PhaseTimes[phase] = now
+				changed = true
+			}
+		}
+		if !changed {
+			return content, nil
+		}
+		return yaml.Marshal(raw)
+	})
+	if err != nil {
+		slog.Warn("record guest phase", "workspace", workspaceName, "phase", phase, "err", err)
 		return
 	}
-	if done {
+	if done && changed {
 		a.recordGuestReady(ctx, workspaceName, raw.PhaseTimes["0"], raw.DoneAt)
 	}
 }
