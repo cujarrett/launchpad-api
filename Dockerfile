@@ -8,7 +8,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o launchpad-api .
 
-FROM ghcr.io/cujarrett/base-distroless:static-debian13@sha256:7b1b08d2682dd148a8865a2dfd31259bb59d6f319edfcb079d1cc65f0228b9b3
+FROM ghcr.io/cujarrett/base-distroless:static-debian13@sha256:30d2c3d27cd6aaa220d8716e8be5771bb3bab6222ef9f0882c3984daabf9a2ab
 COPY --from=build /app/launchpad-api /launchpad-api
 EXPOSE 8080
 ENTRYPOINT ["/launchpad-api"]
