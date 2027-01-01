@@ -139,7 +139,8 @@ func (a *app) handleListGuestWorkspaces(w http.ResponseWriter, r *http.Request) 
 // The body names the workspace and its demo: {"name":"cosmic-factory","kind":"Api"}.
 // The demo lands in the same commit, so the 10-minute clock starts with the build.
 func (a *app) handleCreateGuestWorkspace(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	// A visitor who leaves mid-create must not stop it, or the cap would miss the sandbox.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
 	defer cancel()
 
 	var body struct {
