@@ -30,7 +30,6 @@ spec:
     sqlRef:
       # shared with the reports job
       name: foo-sql
-      backend: private-cloud
     provides:
       - name: baz
         allowedCallers:
@@ -51,7 +50,7 @@ func TestEditXR_TouchesOnlyWhatChanged(t *testing.T) {
 		"remove":          {map[string]any{"replicas": nil}, "    replicas: 1 # one is enough\n", ""},
 		"nested":          {map[string]any{"sqlRef": map[string]any{"name": "bar-sql"}}, "      name: foo-sql", "      name: bar-sql"},
 		"add a block":     {map[string]any{"cache": map[string]any{"enabled": true}}, "      - {host: api.example.com}\n", "      - {host: api.example.com}\n    cache:\n      enabled: true\n"},
-		"remove a block":  {map[string]any{"sqlRef": nil}, "    sqlRef:\n      # shared with the reports job\n      name: foo-sql\n      backend: private-cloud\n", ""},
+		"remove a block":  {map[string]any{"sqlRef": nil}, "    sqlRef:\n      # shared with the reports job\n      name: foo-sql\n", ""},
 		"add to a list": {
 			map[string]any{"consumes": []any{map[string]any{"host": "api.example.com"}, map[string]any{"host": "foo.example.com", "port": 8443.0}}},
 			"      - {host: api.example.com}\n",

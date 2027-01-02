@@ -142,7 +142,6 @@ spec:
 {{- if .Params.sqlRef }}
     sqlRef:
       name: {{ .Params.sqlRef | q }}
-      backend: private-cloud
 {{- end }}
 {{- if .Params.nosqlRef }}
     nosqlRef:
